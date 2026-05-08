@@ -1,0 +1,36 @@
+# ROS2 build artifacts
+build/
+install/
+log/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Test data
+test_data/
+baseline_stage5/
+baseline_log.txt
+baseline_summary.txt
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# External ROS2 packages (отдельные репозитории)
+ros2_ws/src/px4_msgs/
+ros2_ws/src/px4_ros_com/
+
+# PX4-Autopilot (отдельный git-репозиторий)
+PX4-Autopilot/
+
+# TF graph дампы (автогенерируемые tf2_tools)
+frames_*.gv
+frames_*.pdf
+
+# ML модели
+*.pt
