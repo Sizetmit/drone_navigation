@@ -108,7 +108,10 @@ def main():
     node   = rclpy.create_node('waypoint_publisher')
     pub    = node.create_publisher(PoseStamped, '/goal_pose', 10)
 
-    pos = [0.0, 0.0]   # ENU (x=East, y=North)
+    # Sentinel None — wait_for_first_msg ниже различает "позиция не пришла"
+    # от "позиция реально (0,0)". Без этого goal=(0,0) сравнивался с pos=[0,0]
+    # → dist=0 → "достигнута за 0.1с" ещё до прибытия PX4 callback.
+    pos = [None, None]   # ENU (x=East, y=North)
 
     def px4_pos_cb(msg: VehicleLocalPosition):
         # NED → ENU: enu_x = ned_y, enu_y = ned_x
@@ -122,9 +125,21 @@ def main():
         _PX4_QOS,
     )
 
-    # Дать ноде время подписаться
-    for _ in range(10):
-        rclpy.spin_once(node, timeout_sec=0.05)
+    # Ждём первое сообщение PX4 до 3с (на холодном старте DDS может быть медленно)
+    t_wait = time.monotonic()
+    while pos[0] is None and time.monotonic() - t_wait < 3.0:
+        rclpy.spin_once(node, timeout_sec=0.1)
+    if pos[0] is None:
+        node.get_logger().warn(
+            'PX4 позиция не получена за 3с — отказ от запуска. '
+            'Проверь что MicroXRCEAgent работает и PX4 публикует /fmu/out/vehicle_local_position_v1.'
+        )
+        node.destroy_node()
+        rclpy.shutdown()
+        sys.exit(2)
+    node.get_logger().info(
+        f'PX4 позиция получена: ({pos[0]:.2f}, {pos[1]:.2f}) ENU'
+    )
 
     # ── Функция отправки и ожидания ───────────────────────────────────────────
     def send_and_wait(x: float, y: float, label: str = '') -> bool:

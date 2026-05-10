@@ -83,8 +83,9 @@ def vfh_2d(
     depth_profile:      'np.ndarray | None' = None,
     depth_angles:       'np.ndarray | None' = None,
     safe_dist:          float = 1.5,
-    semantic_obstacles: 'Sequence[tuple[float, float, float]] | None' = None,
-    semantic_inflation: float = 2.0,
+    semantic_obstacles:  'Sequence[tuple[float, float, float]] | None' = None,
+    semantic_inflation:  float = 2.0,
+    semantic_inflations: 'Sequence[float] | None' = None,
 ) -> tuple[float, bool]:
     """
     VFH уклонение в горизонтальной плоскости (2D — XY).
@@ -98,8 +99,11 @@ def vfh_2d(
     depth_profile      : ndarray [W] — минимальная глубина по столбцам depth-камеры (м)
     depth_angles       : ndarray [W] — мировые азимуты (ENU рад) для каждого столбца
     safe_dist          : препятствие ближе этой дистанции блокирует направление (м)
-    semantic_obstacles : YOLO-препятствия (x, y, z) ENU — применяется semantic_inflation
-    semantic_inflation : радиус раздувания семантических препятствий (м)
+    semantic_obstacles  : YOLO-препятствия (x, y, z) ENU — применяется инфляция
+    semantic_inflation  : скалярный радиус раздувания семантических препятствий (м),
+                          используется если semantic_inflations не задан
+    semantic_inflations : параллельный semantic_obstacles список радиусов (м) — позволяет
+                          задавать индивидуальный inflation на класс (person=2.0, car=1.5,…)
 
     Возвращает
     ----------
@@ -146,15 +150,20 @@ def vfh_2d(
 
     # ── Семантические препятствия (YOLO, увеличенный отступ) ──────────────────
     if semantic_obstacles:
-        for ox, oy, _ in semantic_obstacles:
+        for i, (ox, oy, _) in enumerate(semantic_obstacles):
             dx = ox - cx
             dy = oy - cy
             dist = math.sqrt(dx * dx + dy * dy)
             if dist < 1e-3 or dist > cfg.influence_r:
                 continue
+            # Per-obstacle inflation (если задан) — иначе общий скаляр.
+            if semantic_inflations is not None and i < len(semantic_inflations):
+                infl = float(semantic_inflations[i])
+            else:
+                infl = semantic_inflation
             angle = math.atan2(dy, dx)
-            density = (semantic_inflation + 1.0) / dist
-            half_angle = math.atan2(semantic_inflation, max(dist, semantic_inflation))
+            density = (infl + 1.0) / dist
+            half_angle = math.atan2(infl, max(dist, infl))
             spread_sectors = max(1, int(math.ceil(half_angle / (2.0 * math.pi / n))))
             center_idx = _sector_index(angle, n)
             for delta in range(-spread_sectors, spread_sectors + 1):

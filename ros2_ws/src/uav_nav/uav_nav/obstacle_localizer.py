@@ -9,6 +9,7 @@
 Публикует:
   /obstacles_3d            — geometry_msgs/PoseArray (позиции в фрейме camera_optical_frame)
   /obstacles_map           — geometry_msgs/PoseArray (позиции в фрейме map)
+  /semantic_obstacles      — vision_msgs/Detection3DArray (позиции + class_id в map)
 
 Параметры:
   depth_timeout   — максимальное устаревание depth-кадра, с (default 0.5)
@@ -40,7 +41,13 @@ import rclpy.time
 from geometry_msgs.msg import Pose, PoseArray, Point, TransformStamped
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import Buffer, TransformListener
-from vision_msgs.msg import Detection2DArray
+from vision_msgs.msg import (
+    BoundingBox3D,
+    Detection2DArray,
+    Detection3D,
+    Detection3DArray,
+    ObjectHypothesisWithPose,
+)
 
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
@@ -155,8 +162,9 @@ def main(args=None):
         'cam_info':   None,
     }
 
-    pub_cam  = node.create_publisher(PoseArray, '/obstacles_3d',  10)
-    pub_map  = node.create_publisher(PoseArray, '/obstacles_map', 10)
+    pub_cam  = node.create_publisher(PoseArray,        '/obstacles_3d',      10)
+    pub_map  = node.create_publisher(PoseArray,        '/obstacles_map',     10)
+    pub_sem  = node.create_publisher(Detection3DArray, '/semantic_obstacles', 10)
 
     def depth_callback(msg: Image) -> None:
         arr = _imgmsg_to_depth(msg)
@@ -189,8 +197,9 @@ def main(args=None):
         cx = cam_info.k[2]
         cy = cam_info.k[5]
 
-        cam_poses: list[Pose] = []
-        map_poses: list[Pose] = []
+        cam_poses: list[Pose]        = []
+        map_poses: list[Pose]        = []
+        sem_dets:  list[Detection3D] = []
 
         # TF camera_optical_frame → map (один раз на весь кадр)
         try:
@@ -212,6 +221,13 @@ def main(args=None):
 
             xc, yc, zc = _backproject(u, v, d, fx, fy, cx, cy)
 
+            # class_id и score из исходной 2D-детекции (yolo_detector кладёт в results[0])
+            class_id = ''
+            score    = 0.0
+            if det.results:
+                class_id = det.results[0].hypothesis.class_id
+                score    = float(det.results[0].hypothesis.score)
+
             p_cam = Pose()
             p_cam.position.x = xc
             p_cam.position.y = yc
@@ -228,6 +244,26 @@ def main(args=None):
                 p_map.orientation.w = 1.0
                 map_poses.append(p_map)
 
+                # Detection3D с классом — целевой канал для семантического планирования
+                d3 = Detection3D()
+                d3.header.stamp    = msg.header.stamp
+                d3.header.frame_id = map_frame
+                bb = BoundingBox3D()
+                bb.center.position.x = xm
+                bb.center.position.y = ym
+                bb.center.position.z = zm
+                bb.center.orientation.w = 1.0
+                # Размер bbox неизвестен (детектор отдаёт 2D) — задаём небольшой плейсхолдер
+                bb.size.x = 0.5
+                bb.size.y = 0.5
+                bb.size.z = 0.5
+                d3.bbox = bb
+                hyp = ObjectHypothesisWithPose()
+                hyp.hypothesis.class_id = class_id
+                hyp.hypothesis.score    = score
+                d3.results.append(hyp)
+                sem_dets.append(d3)
+
         stamp = msg.header.stamp
 
         arr_cam = PoseArray()
@@ -243,12 +279,23 @@ def main(args=None):
             arr_map.poses           = map_poses
             pub_map.publish(arr_map)
 
+        # /semantic_obstacles публикуем всегда (даже пустой) — local_planner
+        # использует пустое сообщение как сигнал "семантика снята".
+        sem_arr = Detection3DArray()
+        sem_arr.header.stamp    = stamp
+        sem_arr.header.frame_id = map_frame
+        sem_arr.detections      = sem_dets
+        pub_sem.publish(sem_arr)
+
     node.create_subscription(Image,            '/camera/depth/image_raw', depth_callback,      CAMERA_QOS)
     node.create_subscription(CameraInfo,       '/camera/camera_info',     info_callback,       CAMERA_QOS)
     node.create_subscription(Detection2DArray, '/yolo/detections',        detections_callback, 10)
 
     node.get_logger().info('Obstacle Localizer запущен.')
-    node.get_logger().info('  /camera/depth/image_raw + /yolo/detections → /obstacles_3d, /obstacles_map')
+    node.get_logger().info(
+        '  /camera/depth/image_raw + /yolo/detections → '
+        '/obstacles_3d, /obstacles_map, /semantic_obstacles'
+    )
 
     try:
         rclpy.spin(node)

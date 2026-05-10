@@ -2,11 +2,20 @@
 Глобальный планировщик пути для БПЛА на фиксированной высоте (2.5D).
 
 Подписывается на:
-  /rtabmap/map            (nav_msgs/OccupancyGrid)  — метаданные карты (размер, origin)
-  /rtabmap/cloud_obstacles (sensor_msgs/PointCloud2) — 3D облако препятствий от SLAM
-  /goal_pose              (geometry_msgs/PoseStamped) — цель из RViz ("2D Goal Pose")
+  /rtabmap/map                          (nav_msgs/OccupancyGrid)   — метаданные карты
+  /rtabmap/cloud_obstacles              (sensor_msgs/PointCloud2)  — 3D препятствия
+  /goal_pose                            (geometry_msgs/PoseStamped)— цель из RViz
+  /fmu/out/vehicle_local_position_v1    (px4_msgs/VehicleLocalPosition) — позиция дрона
+  /slam_crash_alert                     (std_msgs/Bool) — тревога от odometry_watchdog
 
-Получает текущую позицию через TF: map → base_link.
+Текущая позиция дрона берётся напрямую из PX4 EKF (NED → ENU), а НЕ из TF
+map→base_link. SLAM подвержен дрейфу и скачкам после loop closure — путь
+"висит в воздухе" не там где дрон. PX4 EKF стабилен и согласован с тем же
+источником, который использует local_planner и mission_flight (Вариант A).
+
+Карта /rtabmap/grid_map остаётся в map-фрейме как источник препятствий —
+для координат препятствий и goal_pose из RViz фрейм map совпадает с ENU
+PX4 (mission стартует с (0,0)), поэтому никакой TF не нужен.
 
 Публикует:
   /global_path  (nav_msgs/Path) — путь A* на высоте flight_altitude
@@ -31,13 +40,12 @@ from collections import deque
 
 import numpy as np
 import rclpy
-import rclpy.duration
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid, Path
 from px4_msgs.msg import VehicleLocalPosition
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import PointCloud2
-from tf2_ros import Buffer, TransformListener
+from std_msgs.msg import Bool
 
 from uav_nav.algorithms.astar import astar_2d
 
@@ -314,17 +322,17 @@ def main(args=None):
     node.declare_parameter('inflation_radius', 0.2)
     node.declare_parameter('replan_on_new_map', True)
 
-    # ── TF-буфер ─────────────────────────────────────────────────────────────
-    tf_buffer = Buffer()
-    TransformListener(tf_buffer, node)
-
     # ── Состояние ────────────────────────────────────────────────────────────
+    # SLAM-пауза: пока time.monotonic() < slam_alert_until — путь не публикуем.
+    # После того как дрон стабилизируется (≈3с), следующий cloud_callback или
+    # retry_callback (2с) автоматически перепланирует с актуальной позицией.
     state: dict = {
-        'map':         None,   # OccupancyGrid — только метаданные (origin, resolution, size)
-        'cloud':       None,   # PointCloud2   — реальные препятствия из cloud_obstacles
-        'goal':        None,   # PoseStamped
-        'px4_pos':     None,   # (x_enu, y_enu) — fallback если TF недоступен
-        'last_replan': 0.0,    # time.monotonic() последнего вызова try_plan из cloud_callback
+        'map':              None,   # OccupancyGrid — метаданные (origin, resolution, size)
+        'cloud':            None,   # PointCloud2 — облако препятствий cloud_obstacles
+        'goal':             None,   # PoseStamped
+        'px4_pos':          None,   # (x_enu, y_enu) — позиция из PX4 EKF (NED→ENU)
+        'last_replan':      0.0,    # throttle для cloud_callback
+        'slam_alert_until': 0.0,    # time.monotonic() — конец паузы после крэша SLAM
     }
 
     # ── Паблишер пути ─────────────────────────────────────────────────────────
@@ -332,6 +340,15 @@ def main(args=None):
 
     # ── Планирование ─────────────────────────────────────────────────────────
     def try_plan() -> None:
+        # Пауза после тревоги SLAM: дать одометрии стабилизироваться,
+        # чтобы не публиковать путь от прыгнувшей позиции.
+        remaining = state['slam_alert_until'] - time.monotonic()
+        if remaining > 0:
+            node.get_logger().debug(
+                f'SLAM-пауза активна, до перепланирования {remaining:.1f}с'
+            )
+            return
+
         if state['map'] is None:
             node.get_logger().warn('Метаданные карты не получены — жду /rtabmap/map')
             return
@@ -340,32 +357,19 @@ def main(args=None):
             return
         if state['goal'] is None:
             return
+        if state['px4_pos'] is None:
+            node.get_logger().warn(
+                'Позиция от PX4 EKF ещё не получена — '
+                'жду /fmu/out/vehicle_local_position_v1'
+            )
+            return
 
         flight_altitude = abs(node.get_parameter('flight_altitude').value)
         inflation_radius = node.get_parameter('inflation_radius').value
 
-        # Текущая позиция дрона: сначала TF, при неудаче — fallback из PX4 NED
-        try:
-            tf_stamped = tf_buffer.lookup_transform(
-                'map', 'base_link', rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.2),
-            )
-            start_wx = tf_stamped.transform.translation.x
-            start_wy = tf_stamped.transform.translation.y
-        except Exception:
-            if state['px4_pos'] is not None:
-                start_wx, start_wy = state['px4_pos']
-                node.get_logger().warn(
-                    f'TF map→base_link недоступен — использую позицию PX4 '
-                    f'({start_wx:.2f}, {start_wy:.2f}). '
-                    'Запусти slam.launch.py для точной локализации.'
-                )
-            else:
-                node.get_logger().warn(
-                    'TF map→base_link недоступен и позиция PX4 ещё не получена. '
-                    'Убедись что odom_bridge запущен.'
-                )
-                return
+        # Стартовая позиция дрона: PX4 EKF (NED→ENU). Не TF map→base_link —
+        # SLAM дрейфует и скачет после loop closure, путь "висит в воздухе".
+        start_wx, start_wy = state['px4_pos']
         goal_wx  = state['goal'].pose.position.x
         goal_wy  = state['goal'].pose.position.y
 
@@ -579,14 +583,26 @@ def main(args=None):
         try_plan()
 
     def px4_pos_callback(msg: VehicleLocalPosition) -> None:
-        # NED → ENU: x_enu = y_ned, y_enu = x_ned
+        # NED → ENU (как в local_planner._get_pose):
+        #   enu_x = ned_y, enu_y = ned_x, enu_z = -ned_z
+        # Высота не используется для планирования (берём flight_altitude),
+        # но сохраняем для согласованности с другими модулями.
         state['px4_pos'] = (float(msg.y), float(msg.x))
 
+    def slam_crash_callback(msg: Bool) -> None:
+        if not msg.data:
+            return
+        state['slam_alert_until'] = time.monotonic() + 3.0
+        node.get_logger().warn(
+            'SLAM crash alert получен, путь приостановлен на 3 сек'
+        )
+
     # ── Подписки ──────────────────────────────────────────────────────────────
-    node.create_subscription(OccupancyGrid,       '/rtabmap/map',              map_callback,    _MAP_QOS)
-    node.create_subscription(PointCloud2,         '/rtabmap/cloud_obstacles',  cloud_callback,  _CLOUD_QOS)
-    node.create_subscription(PoseStamped,         '/goal_pose',                goal_callback,   10)
-    node.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', px4_pos_callback, _PX4_QOS)
+    node.create_subscription(OccupancyGrid,        '/rtabmap/map',                       map_callback,        _MAP_QOS)
+    node.create_subscription(PointCloud2,          '/rtabmap/cloud_obstacles',           cloud_callback,      _CLOUD_QOS)
+    node.create_subscription(PoseStamped,          '/goal_pose',                         goal_callback,       10)
+    node.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', px4_pos_callback,    _PX4_QOS)
+    node.create_subscription(Bool,                 '/slam_crash_alert',                  slam_crash_callback, 10)
 
     # ── Периодический ретрай ──────────────────────────────────────────────────
     # Нужен если: цель задана, но TF был недоступен в момент goal_callback,

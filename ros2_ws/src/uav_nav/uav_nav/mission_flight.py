@@ -34,7 +34,7 @@ from px4_msgs.msg import (
 )
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 
 class State(Enum):
@@ -84,6 +84,18 @@ class MissionFlight(Node):
         self.pub_command = self.create_publisher(
             VehicleCommand, '/fmu/in/vehicle_command', qos)
 
+        # ── /mission_state (state-based arbitration с local_planner) ──────────
+        # Latched (TRANSIENT_LOCAL): late-subscriber получает текущее состояние.
+        # local_planner публикует velocity setpoints ТОЛЬКО когда state=='MISSION';
+        # в остальное время мы единственный паблишер /fmu/in/trajectory_setpoint.
+        state_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        self.pub_state = self.create_publisher(String, '/mission_state', state_qos)
+
         # ── Подписчики ← PX4 ──────────────────────────────────────────────────
         self.create_subscription(
             VehicleLocalPosition,
@@ -101,6 +113,11 @@ class MissionFlight(Node):
         self.pub_target = self.create_publisher(PoseStamped, '/current_target', 10)
         self.create_subscription(Bool, '/target_reached', self._target_reached_cb, 10)
 
+        # ── Watchdog SLAM-крэшей: при тревоге → HOVER ─────────────────────────
+        self.create_subscription(Bool, '/slam_crash_alert', self._slam_crash_cb, 10)
+        self._suspended_waypoints: list | None = None
+        self._suspended_idx:       int         = 0
+
         # ── Состояние ─────────────────────────────────────────────────────────
         self.state        = State.INIT
         self.position     = [0.0, 0.0, 0.0]   # NED (x=North, y=East, z=Down)
@@ -115,6 +132,7 @@ class MissionFlight(Node):
 
         self._hover_start: int | None = None
         self._hover_wp:    list | None = None
+        self._hover_yaw:   float       = 0.0   # NED yaw, зафиксированный при входе в HOVER
         self._hover_ticks: int        = 0
         self._was_armed:   bool       = False
 
@@ -125,12 +143,44 @@ class MissionFlight(Node):
         self._target_reached: bool      = False  # сигнал от local_planner
 
         self.timer = self.create_timer(0.1, self.tick)
+        self._publish_state()   # начальное состояние (INIT) — latched
         self.get_logger().info(
             f'MissionFlight запущен. '
             f'Высота: {alt} м, threshold: '
             f'{self.get_parameter("waypoint_threshold").value} м. '
             f'Взлетаю → буду ждать цель через "2D Goal Pose" в RViz.'
         )
+
+    # ── State-arbitration helpers ─────────────────────────────────────────────
+
+    def _publish_state(self) -> None:
+        """Опубликовать текущее состояние в /mission_state (latched)."""
+        msg = String()
+        msg.data = self.state.name
+        self.pub_state.publish(msg)
+
+    def _set_state(self, new_state: 'State') -> None:
+        """Сменить состояние и опубликовать его. Используется вместо self.state=X."""
+        if self.state != new_state:
+            self.state = new_state
+            self._publish_state()
+
+    def _enter_hover(self, reason: str) -> None:
+        """Зафиксировать текущую позу PX4 EKF (NED) и переключиться в HOVER.
+
+        Запоминаем position+heading ОДИН раз — в _handle_hover публикуем именно
+        эти значения каждый тик, чтобы дрон не дрейфовал из-за пересчёта.
+        """
+        self._hover_wp  = list(self.position)
+        self._hover_yaw = self.heading
+        if self._hover_ticks == 0:
+            self._hover_ticks = self.tick_counter
+        self.get_logger().info(
+            f'{reason}: HOVER фиксирую позицию '
+            f'NED({self._hover_wp[0]:.2f}, {self._hover_wp[1]:.2f}, {self._hover_wp[2]:.2f}) '
+            f'yaw={math.degrees(self._hover_yaw):.0f}°'
+        )
+        self._set_state(State.HOVER)
 
     # ── Callbacks ─────────────────────────────────────────────────────────────
 
@@ -149,7 +199,7 @@ class MissionFlight(Node):
                 self.get_logger().info(
                     f'Дрон disarmed (состояние: {self.state.name}) — миссия завершена'
                 )
-                self.state = State.DONE
+                self._set_state(State.DONE)
 
     def _goal_changed(self, new_goal: list) -> bool:
         """True если новая цель отличается от предыдущей более чем на 1 м."""
@@ -226,20 +276,38 @@ class MissionFlight(Node):
             self._hover_ticks = 0   # re-arm → свежая миссия, таймер посадки сбрасывается
             kind = 'новый goal' if is_new_goal else 'перепланирование'
             self.get_logger().info(f'DONE → OFFBOARD: {kind}, re-arm')
-            self.state = State.OFFBOARD
+            self._set_state(State.OFFBOARD)
 
-        # HOVER, MISSION: переходим в MISSION при любом пути.
-        elif self.state in (State.HOVER, State.MISSION):
-            if self.state != State.MISSION:
-                self.get_logger().info(f'HOVER → MISSION')
-            self.state = State.MISSION
+        # MISSION: продолжаем лететь, состояние не трогаем (waypoints обновлены выше).
+        elif self.state == State.MISSION:
+            pass
+
+        # HOVER: выходим в MISSION только если есть waypoints, до которых ещё не
+        # долетели. Раньше HOVER → MISSION на любой /global_path → при повторных
+        # перепланированиях той же цели local_planner мгновенно публиковал
+        # /target_reached (2D близко) → MISSION → HOVER → ... осцилляция 5-10 Гц,
+        # OffboardControlMode дёргалось position↔velocity → PX4 failsafe RTL,
+        # дрон уходил на 28м вверх (2026-05-10).
+        elif self.state == State.HOVER:
+            wt = self.get_parameter('waypoint_threshold').value
+            last_wp = new_wps[-1]
+            dist_to_last = math.sqrt(
+                (self.position[0] - last_wp[0]) ** 2 +
+                (self.position[1] - last_wp[1]) ** 2 +
+                (self.position[2] - last_wp[2]) ** 2
+            )
+            if is_new_goal or dist_to_last > wt * 2.0:
+                reason = 'новый goal' if is_new_goal else f'до цели {dist_to_last:.1f}м'
+                self.get_logger().info(f'HOVER → MISSION ({reason})')
+                self._set_state(State.MISSION)
+            # иначе: остаёмся в HOVER, ждём НОВОГО goal от пользователя
 
         # ALIGN: прерываем только при новой цели; перепланирование не трогаем
         # (дрон завершит поворот и сам перейдёт в MISSION).
         elif self.state == State.ALIGN:
             if is_new_goal:
                 self.get_logger().info('ALIGN → MISSION: новый goal')
-                self.state = State.MISSION
+                self._set_state(State.MISSION)
 
         # TAKEOFF: path_received=True уже установлен → следующий тик сделает переход.
         elif self.state == State.TAKEOFF:
@@ -257,6 +325,20 @@ class MissionFlight(Node):
     def _target_reached_cb(self, msg: Bool) -> None:
         if msg.data and self.state == State.MISSION:
             self._target_reached = True
+
+    def _slam_crash_cb(self, msg: Bool) -> None:
+        if not msg.data:
+            return
+        if self.state in (State.MISSION, State.ALIGN):
+            self.get_logger().error(
+                f'SLAM crash alert — приостанавливаю миссию '
+                f'(была в {self.state.name}, wp {self.wp_index}/{len(self.waypoints)})'
+            )
+            # Сохраняем для возможного возобновления через тот же _path_cb
+            self._suspended_waypoints = list(self.waypoints)
+            self._suspended_idx       = self.wp_index
+            self._hover_ticks         = 0   # сброс HOVER-таймера
+            self._enter_hover('SLAM crash alert')
 
     def _publish_current_target(self, ned_wp: list) -> None:
         """NED waypoint [ned_x, ned_y, ned_z] → ENU PoseStamped на /current_target."""
@@ -377,7 +459,7 @@ class MissionFlight(Node):
         self.publish_setpoint(0.0, 0.0, self._takeoff_z)
         if self.tick_counter >= 10:
             self.get_logger().info('INIT → OFFBOARD')
-            self.state = State.OFFBOARD
+            self._set_state(State.OFFBOARD)
 
     def _handle_offboard(self):
         # nav_state == 14 → NAVIGATION_STATE_OFFBOARD (PX4 подтвердил режим)
@@ -389,7 +471,7 @@ class MissionFlight(Node):
             self.get_logger().info(f'Жду OFFBOARD от PX4... nav_state={self.nav_state}')
         if self.nav_state == 14:
             self.get_logger().info('OFFBOARD → ARM')
-            self.state = State.ARM
+            self._set_state(State.ARM)
 
     def _handle_arm(self):
         self.publish_setpoint(self.position[0], self.position[1], self._takeoff_z)
@@ -397,7 +479,7 @@ class MissionFlight(Node):
             VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=1.0)
         if self.arming_state == 2:
             self.get_logger().info('ARM → TAKEOFF')
-            self.state = State.TAKEOFF
+            self._set_state(State.TAKEOFF)
 
     def _handle_takeoff(self):
         self.publish_setpoint(self.position[0], self.position[1], self._takeoff_z)
@@ -424,7 +506,7 @@ class MissionFlight(Node):
 
         if self.path_received:
             self.get_logger().info('TAKEOFF → MISSION: путь получен')
-            self.state = State.MISSION
+            self._set_state(State.MISSION)
         else:
             waited = self.tick_counter - self._hover_start
             if waited > 0 and waited % 100 == 0:
@@ -441,7 +523,7 @@ class MissionFlight(Node):
                 f'ALIGN → MISSION: heading={math.degrees(self.heading):.0f}° '
                 f'(target={math.degrees(self._align_yaw):.0f}°)'
             )
-            self.state = State.MISSION
+            self._set_state(State.MISSION)
 
     def _handle_mission(self):
         # Сигнал от local_planner: текущая точка достигнута
@@ -455,14 +537,10 @@ class MissionFlight(Node):
             self.wp_index += 1
 
         if self.wp_index >= len(self.waypoints):
-            self._hover_wp = self.waypoints[-1] if self.waypoints else None
-            if self._hover_ticks == 0:
-                self._hover_ticks = self.tick_counter
-                self.get_logger().info(
-                    'MISSION → HOVER: все точки пройдены, '
-                    'жду перепланирования (карта расширяется)'
-                )
-            self.state = State.HOVER
+            self._enter_hover(
+                'MISSION → HOVER: все точки пройдены, '
+                'жду перепланирования (карта расширяется)'
+            )
             return
 
         # Публикуем текущую точку для local_planner (каждый тик, чтобы не устарело)
@@ -470,7 +548,9 @@ class MissionFlight(Node):
 
     def _handle_hover(self):
         if self._hover_wp is not None:
-            self.publish_setpoint(*self._hover_wp, self.heading)
+            # Зафиксированная позиция и yaw — НЕ пересчитываем каждый тик,
+            # иначе мелкие шумы EKF ведут к дрейфу по горизонтали.
+            self.publish_setpoint(*self._hover_wp, self._hover_yaw)
         else:
             self.publish_setpoint(self.position[0], self.position[1], self._takeoff_z, self.heading)
 
@@ -484,12 +564,12 @@ class MissionFlight(Node):
             self.get_logger().info(
                 f'HOVER → LAND: {timeout_ticks // 10} с без нового пути, посадка'
             )
-            self.state = State.LAND
+            self._set_state(State.LAND)
 
     def _handle_land(self):
         self.send_command(VehicleCommand.VEHICLE_CMD_NAV_LAND)
         self.get_logger().info('LAND → DONE: команда посадки отправлена')
-        self.state = State.DONE
+        self._set_state(State.DONE)
 
 
 def main(args=None):

@@ -2,8 +2,11 @@
 Локальный планировщик БПЛА на основе VFH.
 
 Два источника препятствий:
-  1. /camera/depth/image_raw — геометрия (стены, коробки)
-  2. /obstacles_map (от obstacle_localizer+YOLO) — семантика
+  1. /camera/depth/image_raw   — геометрия (стены, коробки)
+  2. /semantic_obstacles       — vision_msgs/Detection3DArray от obstacle_localizer+YOLO,
+                                 несёт class_id (person/car/…). Per-class правила
+                                 (inflation, speed_factor, trigger_distance) загружаются
+                                 из config/semantic_rules.yaml.
 
 Взаимодействие с mission_flight:
   Вход:  /current_target  (geometry_msgs/PoseStamped, ENU map-frame) — текущий waypoint
@@ -18,20 +21,55 @@ velocity setpoints в PX4. В остальное время молчит (поз
 """
 
 import math
+import os
 import time
 from collections import deque
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PoseArray, PoseStamped
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from geometry_msgs.msg import Point, PoseStamped
 from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleLocalPosition
 from rclpy.clock import Clock
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, ColorRGBA, String
+from vision_msgs.msg import Detection3DArray
+from visualization_msgs.msg import Marker, MarkerArray
 
 from uav_nav.algorithms.vfh import VFHConfig, vfh_2d
+
+# Цвета RViz-маркеров по классам COCO. Незнакомый класс → синий.
+_CLASS_COLORS: dict[str, tuple[float, float, float]] = {
+    'person':     (1.0, 0.0, 0.0),     # красный
+    'bicycle':    (1.0, 0.5, 0.0),     # оранжевый
+    'motorcycle': (1.0, 0.5, 0.0),
+    'car':        (1.0, 1.0, 0.0),     # жёлтый
+    'truck':      (1.0, 0.4, 0.2),     # тёмно-оранжевый
+    'bus':        (1.0, 0.6, 0.0),
+}
+_DEFAULT_COLOR = (0.0, 0.5, 1.0)        # синий
+
+# Дефолтные правила, если YAML не найден — чтобы стек не упал.
+_FALLBACK_RULES: dict = {
+    'person':  {'inflation_radius': 2.0, 'speed_factor': 0.5, 'trigger_distance': 5.0,
+                'allow_vertical_avoidance': False, 'max_object_height': 2.0},
+    'car':     {'inflation_radius': 1.5, 'speed_factor': 1.0, 'trigger_distance': 3.0,
+                'allow_vertical_avoidance': True,  'max_object_height': 1.8},
+    'default': {'inflation_radius': 1.0, 'speed_factor': 1.0, 'trigger_distance': 2.0,
+                'allow_vertical_avoidance': False, 'max_object_height': 5.0},
+}
+
+# safety margin (м) над max_object_height — финальная Z цель = max_height + margin.
+# 1.0м даёт запас от шумов высоты, обтекания и неточности 3D детекций.
+_VERT_SAFETY_MARGIN     = 1.0
+# конус впереди (рад), в котором препятствие считается "на пути". 30° = ±π/6.
+_VERT_CONE_HALF         = math.pi / 6.0
+# гистерезис деактивации climb-режима. После последнего candidate ждём N тиков (10 при 10Hz=1с)
+# прежде чем спускаться обратно — защита от мерцания YOLO между кадрами.
+_VERT_HOLD_TICKS        = 10
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -52,6 +90,13 @@ _CAM_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
 )
+# Latched: late-subscriber получает текущее /mission_state от mission_flight.
+_STATE_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+)
 
 
 class LocalPlanner(Node):
@@ -59,18 +104,27 @@ class LocalPlanner(Node):
     def __init__(self):
         super().__init__('local_planner')
 
-        self.declare_parameter('cruise_speed',      CRUISE_SPEED)
-        self.declare_parameter('avoid_speed',       AVOID_SPEED)
-        self.declare_parameter('goal_radius',       0.7)
-        self.declare_parameter('safe_dist',         SAFE_DIST)
-        self.declare_parameter('person_inflation',  PERSON_INFLATION)
-        self.declare_parameter('hfov',              1.047)   # рад, 60° — горизонтальный FOV камеры
-        self.declare_parameter('target_timeout',    0.4)     # с — время жизни /current_target
+        self.declare_parameter('cruise_speed',       CRUISE_SPEED)
+        self.declare_parameter('avoid_speed',        AVOID_SPEED)
+        self.declare_parameter('goal_radius',        0.7)
+        self.declare_parameter('safe_dist',          SAFE_DIST)
+        self.declare_parameter('person_inflation',   PERSON_INFLATION)  # fallback при отсутствии YAML
+        self.declare_parameter('hfov',               1.047)             # рад, 60°
+        self.declare_parameter('target_timeout',     0.4)                # с — TTL /current_target
+        self.declare_parameter('semantic_rules_path', '')                # пусто = искать в share/uav_nav/config
+
+        self._semantic_rules: dict = self._load_semantic_rules()
 
         # ── Состояние ─────────────────────────────────────────────────────────
         self._current_target:    PoseStamped | None = None
         self._last_target_time:  float              = 0.0
         self._target_acked:      bool               = False   # True после публикации /target_reached
+
+        # State-based arbitration: публикуем velocity setpoints только когда
+        # mission_flight в состоянии MISSION. В других состояниях (TAKEOFF, HOVER,
+        # LAND) PX4 управляется position-режимом из mission_flight — два паблишера
+        # на /fmu/in/trajectory_setpoint вызывали race condition.
+        self._mission_state: str = 'INIT'
 
         # Поза дрона из PX4 EKF (NED). Используется напрямую вместо TF map→base_link,
         # т.к. RTAB-Map отвергает loop closures → визуальная одометрия дрейфит на ~1м,
@@ -80,11 +134,23 @@ class LocalPlanner(Node):
         self._px4_ned_z:  float | None = None
         self._px4_yaw:    float | None = None   # NED heading
 
-        self._obstacles:         list               = []      # (x,y,z) ENU от YOLO
+        # Семантические препятствия от /semantic_obstacles. Каждый элемент:
+        #   {'x','y','z','class_id','inflation','speed_factor','trigger_distance'}
+        self._semantic_obs:      list[dict]        = []
+        # Класс ближайшего "медленного" препятствия в прошлый тик — для логирования
+        # только при изменениях ("был person → нет person").
+        self._last_slow_class:   str | None        = None
+        # 3D обход: climb-режим. Когда впереди в конусе trigger_distance стоит
+        # объект с allow_vertical_avoidance=true, дрон поднимается выше его max_height+margin.
+        self._in_climb:          bool              = False
+        self._climb_z:           float | None      = None
+        self._climb_class:       str | None        = None
+        self._no_candidate_ticks: int              = 0
         self._depth_profile:     np.ndarray | None = None    # min глубина по столбцам
         self._cam_fx:            float | None      = None
         self._cam_cx:            float | None      = None
         self._diag_counter:      int               = 0       # тротлинг диагностических логов
+        self._sem_rx_counter:    int               = 0       # тротлинг SEMANTIC_RX логов
         self._yaw_history:       deque             = deque(maxlen=YAW_SMOOTH_N)
 
         # ── PX4 publishers ────────────────────────────────────────────────────
@@ -94,14 +160,19 @@ class LocalPlanner(Node):
         # ── Обратная связь с mission_flight ───────────────────────────────────
         self._pub_reached = self.create_publisher(Bool, '/target_reached', 10)
 
+        # ── Визуализация семантики в RViz ─────────────────────────────────────
+        self._pub_markers = self.create_publisher(MarkerArray, '/semantic_visualization', 10)
+
         # ── Подписки ──────────────────────────────────────────────────────────
-        self.create_subscription(PoseStamped, '/current_target',            self._target_cb,   10)
-        self.create_subscription(PoseArray,   '/obstacles_map',             self._obstacles_cb, 10)
-        self.create_subscription(Image,       '/camera/depth/image_raw',    self._depth_cb,    _CAM_QOS)
-        self.create_subscription(CameraInfo,  '/camera/camera_info',        self._caminfo_cb,  _CAM_QOS)
+        self.create_subscription(PoseStamped,      '/current_target',            self._target_cb,        10)
+        self.create_subscription(Detection3DArray, '/semantic_obstacles',        self._semantic_cb,      10)
+        self.create_subscription(Image,            '/camera/depth/image_raw',    self._depth_cb,         _CAM_QOS)
+        self.create_subscription(CameraInfo,       '/camera/camera_info',        self._caminfo_cb,       _CAM_QOS)
         self.create_subscription(VehicleLocalPosition,
                                  '/fmu/out/vehicle_local_position_v1',
                                  self._px4_pos_cb, _PX4_QOS)
+        self.create_subscription(String, '/mission_state',
+                                 self._mission_state_cb, _STATE_QOS)
 
         self.create_timer(0.1, self._control_loop)
         self.get_logger().info(
@@ -128,8 +199,45 @@ class LocalPlanner(Node):
         self._current_target   = msg
         self._last_target_time = time.monotonic()
 
-    def _obstacles_cb(self, msg: PoseArray) -> None:
-        self._obstacles = [(p.position.x, p.position.y, p.position.z) for p in msg.poses]
+    def _semantic_cb(self, msg: Detection3DArray) -> None:
+        """Detection3DArray → список dict-ов с per-class правилами + публикация маркеров."""
+        rules = self._semantic_rules
+        default_rule = rules.get('default', _FALLBACK_RULES['default'])
+
+        new_obs: list[dict] = []
+        for det in msg.detections:
+            cls = det.results[0].hypothesis.class_id if det.results else ''
+            rule = rules.get(cls, default_rule)
+            new_obs.append({
+                'x':                float(det.bbox.center.position.x),
+                'y':                float(det.bbox.center.position.y),
+                'z':                float(det.bbox.center.position.z),
+                'class_id':         cls,
+                'inflation':        float(rule.get('inflation_radius', default_rule['inflation_radius'])),
+                'speed_factor':     float(rule.get('speed_factor',     default_rule['speed_factor'])),
+                'trigger_distance': float(rule.get('trigger_distance', default_rule['trigger_distance'])),
+                'allow_vertical':   bool(rule.get('allow_vertical_avoidance',
+                                                  default_rule.get('allow_vertical_avoidance', False))),
+                'max_height':       float(rule.get('max_object_height',
+                                                   default_rule.get('max_object_height', 5.0))),
+            })
+        self._semantic_obs = new_obs
+        self._publish_markers(msg.header.frame_id or 'map', msg.header.stamp)
+
+        # DIAG (временно): подтверждаем что _semantic_cb вызывается и что class+rule
+        # правильно резолвятся. Throttle 1Hz через _diag_counter.
+        if new_obs:
+            self._sem_rx_counter += 1
+            if self._sem_rx_counter % 10 == 0:
+                summary = ', '.join(
+                    f"{o['class_id']}[infl={o['inflation']:.1f},sf={o['speed_factor']:.2f}]"
+                    for o in new_obs[:4]
+                )
+                self.get_logger().info(
+                    f'SEMANTIC_RX: {len(new_obs)} obs → {summary}'
+                )
+        else:
+            self._sem_rx_counter = 0
 
     def _depth_cb(self, msg: Image) -> None:
         arr = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.width).copy()
@@ -168,6 +276,165 @@ class LocalPlanner(Node):
         self._px4_ned_y = float(msg.y)
         self._px4_ned_z = float(msg.z)
         self._px4_yaw   = float(msg.heading)   # NED yaw (рад, от North CW)
+
+    def _mission_state_cb(self, msg: String) -> None:
+        new_state = msg.data
+        if new_state != self._mission_state:
+            self.get_logger().info(
+                f'mission_state: {self._mission_state} → {new_state}'
+            )
+            # При выходе из MISSION очищаем yaw-историю и climb-state — иначе
+            # при следующем входе сглаживание стартует с устаревших значений,
+            # а climb-режим может остаться "залипшим" с прошлой миссии и
+            # выдать ложный "3D AVOID: clear" в начале новой.
+            if new_state != 'MISSION':
+                self._yaw_history.clear()
+                self._target_acked       = False
+                self._in_climb           = False
+                self._climb_z            = None
+                self._climb_class        = None
+                self._no_candidate_ticks = 0
+                self._last_slow_class    = None
+        self._mission_state = new_state
+
+    # ── 3D обход (вертикальный пролёт над низкими объектами) ──────────────────
+
+    def _compute_fly_over_z(
+        self,
+        px: float, py: float, pz: float,
+        tx: float, ty: float, tz: float,
+    ) -> 'tuple[float | None, str | None]':
+        """Поиск кандидата на пролёт сверху.
+
+        Препятствие — кандидат если:
+          1. allow_vertical=True
+          2. дистанция в XY ≤ trigger_distance (своя для каждого класса)
+          3. лежит в конусе ±_VERT_CONE_HALF от направления "к цели"
+
+        Из всех кандидатов выбираем тот, что требует наибольшую целевую высоту
+        (target_z = max_height + safety_margin) — чтобы перелететь сразу всех.
+        Возвращает (target_z, class_id) или (None, None).
+        """
+        goal_angle = math.atan2(ty - py, tx - px)
+        best_z: float | None = None
+        best_cls: str | None = None
+        for o in self._semantic_obs:
+            if not o.get('allow_vertical', False):
+                continue
+            dx = o['x'] - px
+            dy = o['y'] - py
+            dist = math.hypot(dx, dy)
+            if dist < 1e-3 or dist > o['trigger_distance']:
+                continue
+            ang = math.atan2(dy, dx)
+            diff = (ang - goal_angle + math.pi) % (2.0 * math.pi) - math.pi
+            if abs(diff) > _VERT_CONE_HALF:
+                continue
+            target_z = float(o['max_height']) + _VERT_SAFETY_MARGIN
+            if best_z is None or target_z > best_z:
+                best_z = target_z
+                best_cls = o['class_id']
+        return best_z, best_cls
+
+    # ── Семантические правила и визуализация ──────────────────────────────────
+
+    def _load_semantic_rules(self) -> dict:
+        """Прочитать config/semantic_rules.yaml. Если путь явно задан — берём его,
+        иначе ищем в share/uav_nav/config. Падать не имеем права — отдаём fallback."""
+        path = str(self.get_parameter('semantic_rules_path').value or '').strip()
+        if not path:
+            try:
+                pkg = get_package_share_directory('uav_nav')
+                path = os.path.join(pkg, 'config', 'semantic_rules.yaml')
+            except Exception:
+                self.get_logger().warn(
+                    'semantic_rules: пакет uav_nav share-dir не найден, использую дефолты'
+                )
+                return dict(_FALLBACK_RULES)
+        if not os.path.isfile(path):
+            self.get_logger().warn(
+                f'semantic_rules: {path} не найден — использую дефолты'
+            )
+            return dict(_FALLBACK_RULES)
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = yaml.safe_load(f) or {}
+            rules = data.get('semantic_rules', {})
+            if not isinstance(rules, dict) or not rules:
+                raise ValueError('semantic_rules пустой или не словарь')
+            self.get_logger().info(
+                f'semantic_rules: загружено {len(rules)} правил из {path}'
+            )
+            return rules
+        except Exception as e:
+            self.get_logger().error(
+                f'semantic_rules: ошибка чтения {path} ({e}) — использую дефолты'
+            )
+            return dict(_FALLBACK_RULES)
+
+    def _publish_markers(self, frame_id: str, stamp) -> None:
+        """MarkerArray для RViz: сферы с прозрачностью 0.3, цвет по классу."""
+        ma = MarkerArray()
+        # Очищающий маркер — RViz удалит все предыдущие в нашем namespace, чтобы
+        # маркеры не "залипали" когда детекции пропали из кадра.
+        clear = Marker()
+        clear.header.frame_id = frame_id
+        clear.header.stamp    = stamp
+        clear.ns              = 'semantic'
+        clear.action          = Marker.DELETEALL
+        ma.markers.append(clear)
+
+        for i, o in enumerate(self._semantic_obs):
+            m = Marker()
+            m.header.frame_id = frame_id
+            m.header.stamp    = stamp
+            m.ns              = 'semantic'
+            m.id              = i
+            m.type            = Marker.SPHERE
+            m.action          = Marker.ADD
+            m.pose.position.x = o['x']
+            m.pose.position.y = o['y']
+            m.pose.position.z = o['z']
+            m.pose.orientation.w = 1.0
+            # Диаметр = 2 * inflation_radius
+            d = 2.0 * o['inflation']
+            m.scale.x = d
+            m.scale.y = d
+            m.scale.z = d
+            r, g, b = _CLASS_COLORS.get(o['class_id'], _DEFAULT_COLOR)
+            m.color = ColorRGBA(r=float(r), g=float(g), b=float(b), a=0.3)
+            # 0.5с — детекции идут ~10Hz; если поток прервётся, маркеры исчезнут.
+            m.lifetime.sec     = 0
+            m.lifetime.nanosec = 500_000_000
+            ma.markers.append(m)
+
+            # Зелёная стрелка вверх над сферой — индикатор "можно пролететь сверху".
+            # ID со смещением 1000, чтобы не пересекаться со сферами.
+            if o.get('allow_vertical', False):
+                arrow_top = float(o['max_height']) + _VERT_SAFETY_MARGIN
+                a = Marker()
+                a.header.frame_id = frame_id
+                a.header.stamp    = stamp
+                a.ns              = 'semantic'
+                a.id              = i + 1000
+                a.type            = Marker.ARROW
+                a.action          = Marker.ADD
+                # Points-based ARROW: start = объект, end = на высоте target.
+                # Z объекта (o['z']) — это высота детекции (центр bbox); используем
+                # как нижнюю точку, верхняя на arrow_top в map-frame.
+                a.points = [
+                    Point(x=o['x'], y=o['y'], z=o['z']),
+                    Point(x=o['x'], y=o['y'], z=arrow_top),
+                ]
+                a.scale.x = 0.1   # диаметр стержня
+                a.scale.y = 0.25  # диаметр головки
+                a.scale.z = 0.3   # длина головки
+                a.color   = ColorRGBA(r=0.0, g=1.0, b=0.0, a=0.6)
+                a.lifetime.sec     = 0
+                a.lifetime.nanosec = 500_000_000
+                ma.markers.append(a)
+
+        self._pub_markers.publish(ma)
 
     # ── Утилиты ───────────────────────────────────────────────────────────────
 
@@ -217,6 +484,12 @@ class LocalPlanner(Node):
     # ── Главный цикл ──────────────────────────────────────────────────────────
 
     def _control_loop(self) -> None:
+        # Gate: публикуем setpoints на /fmu/in/trajectory_setpoint ТОЛЬКО когда
+        # mission_flight в состоянии MISSION. В других состояниях он сам
+        # управляет PX4 (position-mode), и наш velocity-setpoint вызывал race.
+        if self._mission_state != 'MISSION':
+            return
+
         timeout = float(self.get_parameter('target_timeout').value)
         if (self._current_target is None
                 or time.monotonic() - self._last_target_time > timeout):
@@ -232,15 +505,51 @@ class LocalPlanner(Node):
         tx, ty, tz = tgt.x, tgt.y, tgt.z
 
         dist_2d = math.sqrt((px - tx) ** 2 + (py - ty) ** 2)
+        dz_to_goal = tz - pz   # ENU: положительный = надо лезть вверх
 
-        # ── Цель достигнута ───────────────────────────────────────────────────
-        goal_radius = float(self.get_parameter('goal_radius').value)
-        if dist_2d < goal_radius:
+        # ── Зоны вокруг цели ──────────────────────────────────────────────────
+        # goal_radius   — снаружи: cruise speed + VFH (избегание препятствий)
+        # precise_radius — внутри: точное наведение без VFH (мы уже у цели,
+        #                  препятствий быть не должно — global_planner довёл сюда)
+        # внутри precise_radius И |dz| < z_tolerance — target_reached, full stop.
+        #
+        # Зачем 2 уровня: при goal_radius=1.2 и waypoint_publisher.wait_tolerance=1.0,
+        # старт-в-радиусе (drone at 6.09, goal at 5.0 → 1.09м) приводил к
+        # моментальному target_reached, дрон стоял в 1.09м от цели,
+        # waypoint_publisher не считал достигнутым → таймаут (2026-05-10).
+        # Теперь дрон в этом случае плавно доезжает до precise_radius (~0.5м).
+        goal_radius    = float(self.get_parameter('goal_radius').value)
+        precise_radius = max(0.3, goal_radius * 0.4)
+        z_tolerance    = max(0.3, goal_radius / 2.0)
+
+        if dist_2d < precise_radius and abs(dz_to_goal) < z_tolerance:
+            # Полностью достигли цели (XY и Z) — full stop
             if not self._target_acked:
                 self._target_acked = True
                 self._pub_reached.publish(Bool(data=True))
-                self.get_logger().info(f'Цель достигнута (dist2d={dist_2d:.2f}м)')
+                self.get_logger().info(
+                    f'Цель достигнута (dist2d={dist_2d:.2f}м, dz={dz_to_goal:.2f}м)'
+                )
             self._pub_velocity(0.0, 0.0, 0.0, yaw)
+            return
+
+        if dist_2d < goal_radius:
+            # Точное наведение в финальную точку: летим прямо к цели, скорость
+            # пропорциональна оставшейся дистанции (плавная остановка).
+            # VFH здесь не используем — близко к waypoint препятствий быть не
+            # должно, иначе global_planner провёл бы путь иначе.
+            avoid_speed = float(self.get_parameter('avoid_speed').value)
+            target_speed = max(0.2, min(avoid_speed, dist_2d * 1.5))
+            if dist_2d > 1e-3:
+                v_east  = target_speed * (tx - px) / dist_2d
+                v_north = target_speed * (ty - py) / dist_2d
+            else:
+                v_east  = 0.0
+                v_north = 0.0
+            v_up        = max(-1.0, min(1.0, dz_to_goal))
+            yaw_to_goal = math.atan2(ty - py, tx - px)
+            self._pub_velocity(v_north, v_east, -v_up, yaw_to_goal)
+            self._yaw_history.clear()   # выходим из VFH-режима — сброс сглаживания
             return
 
         # ── Подготовка depth-профиля ──────────────────────────────────────────
@@ -249,18 +558,31 @@ class LocalPlanner(Node):
         if depth_profile is not None:
             depth_angles_arr = self._depth_angles(len(depth_profile), yaw)
 
-        # ── VFH ───────────────────────────────────────────────────────────────
+        # ── VFH с семантическим per-class inflation ──────────────────────────
+        sem_xyz  = [(o['x'], o['y'], o['z']) for o in self._semantic_obs]
+        sem_infl = [o['inflation']            for o in self._semantic_obs]
+
+        # DIAG: показываем что реально передаётся в VFH (5Hz, только если есть семантика)
+        if sem_xyz and self._diag_counter % 5 == 0:
+            dists = [math.hypot(o['x'] - px, o['y'] - py) for o in self._semantic_obs]
+            descr = ', '.join(
+                f"{o['class_id']}@{d:.1f}m(infl={i:.1f})"
+                for o, d, i in zip(self._semantic_obs, dists, sem_infl)
+            )
+            self.get_logger().info(f'VFH_IN: drone=({px:.1f},{py:.1f}) sem=[{descr}]')
+
         cfg = VFHConfig(influence_r=5.0, threshold=1.0)
         yaw_cmd, blocked = vfh_2d(
             (px, py, pz),
             (tx, ty, tz),
             [],                                                      # геом. точки не используем — только depth
             cfg,
-            depth_profile      = depth_profile,
-            depth_angles       = depth_angles_arr,
-            safe_dist          = float(self.get_parameter('safe_dist').value),
-            semantic_obstacles = self._obstacles if self._obstacles else None,
-            semantic_inflation = float(self.get_parameter('person_inflation').value),
+            depth_profile       = depth_profile,
+            depth_angles        = depth_angles_arr,
+            safe_dist           = float(self.get_parameter('safe_dist').value),
+            semantic_obstacles  = sem_xyz if sem_xyz else None,
+            semantic_inflation  = float(self.get_parameter('person_inflation').value),
+            semantic_inflations = sem_infl if sem_infl else None,
         )
 
         if blocked:
@@ -284,13 +606,91 @@ class LocalPlanner(Node):
             depth_profile is not None
             and np.nanmin(depth_profile) < safe * NEAR_OBS_FACTOR
         )
-        speed = (float(self.get_parameter('avoid_speed').value) if near_obstacle
-                 else float(self.get_parameter('cruise_speed').value))
+        base_speed = (float(self.get_parameter('avoid_speed').value) if near_obstacle
+                      else float(self.get_parameter('cruise_speed').value))
+
+        # Семантическое замедление: ищем ближайшее препятствие со speed_factor < 1.0
+        # внутри его собственного trigger_distance. Линейная интерполяция от
+        # speed_factor (вплотную) до 1.0 (на trigger_distance) — без рывков.
+        slow_mult         = 1.0
+        slow_class:  str | None  = None
+        slow_dist:   float       = float('inf')
+        for o in self._semantic_obs:
+            sf = o['speed_factor']
+            if sf >= 1.0:
+                continue
+            trig = o['trigger_distance']
+            if trig <= 1e-3:
+                continue
+            d = math.hypot(o['x'] - px, o['y'] - py)
+            if d > trig:
+                continue
+            t  = max(0.0, min(1.0, d / trig))
+            mult = sf + (1.0 - sf) * t
+            if d < slow_dist:
+                slow_dist  = d
+                slow_class = o['class_id']
+                slow_mult  = mult
+        speed = base_speed * slow_mult
+
+        if slow_class != self._last_slow_class:
+            if slow_class is None:
+                self.get_logger().info(
+                    f'SEMANTIC: ушли от {self._last_slow_class} → cruise restored'
+                )
+            else:
+                self.get_logger().info(
+                    f'SEMANTIC: ближайший {slow_class} на {slow_dist:.1f}м → '
+                    f'speed_mult={slow_mult:.2f} (base→{speed:.2f}м/с)'
+                )
+            self._last_slow_class = slow_class
+
+        # DIAG: при наличии семантики каждые 0.5с (5 тиков) показываем что выбрано.
+        # Особенно важно если slow_class=None при наличии obs — значит вне trigger_distance.
+        if self._semantic_obs and self._diag_counter % 5 == 0:
+            min_d = min(math.hypot(o['x'] - px, o['y'] - py) for o in self._semantic_obs)
+            self.get_logger().info(
+                f'SLOW: nearest_d={min_d:.1f}m, slow_class={slow_class}, '
+                f'mult={slow_mult:.2f}, base={base_speed:.2f}, final_speed={speed:.2f}'
+            )
 
         # ENU → NED: v_north = speed*sin(yaw_enu), v_east = speed*cos(yaw_enu)
         v_east  = speed * math.cos(yaw_smoothed)
         v_north = speed * math.sin(yaw_smoothed)
-        dz      = tz - pz
+
+        # ── 3D обход: проверка на fly-over кандидата ─────────────────────────
+        # Кандидат = низкое препятствие с allow_vertical=True в конусе ±30°
+        # от направления на цель, в пределах trigger_distance.
+        fly_over_z, fly_over_cls = self._compute_fly_over_z(px, py, pz, tx, ty, tz)
+        if fly_over_z is not None:
+            if not self._in_climb:
+                self.get_logger().info(
+                    f'3D AVOID: {fly_over_cls} впереди → подъём с {pz:.1f}м '
+                    f'до {fly_over_z:.1f}м'
+                )
+                self._in_climb = True
+            self._climb_z          = fly_over_z
+            self._climb_class      = fly_over_cls
+            self._no_candidate_ticks = 0
+        else:
+            if self._in_climb:
+                self._no_candidate_ticks += 1
+                if self._no_candidate_ticks >= _VERT_HOLD_TICKS:
+                    self.get_logger().info(
+                        f'3D AVOID: clear, возврат к высоте {tz:.1f}м'
+                    )
+                    self._in_climb           = False
+                    self._climb_z            = None
+                    self._climb_class        = None
+                    self._no_candidate_ticks = 0
+
+        # Целевая Z: либо штатная (waypoint.z), либо climb_z с защитой от спуска.
+        # Пока активен climb — не опускаемся ниже climb_z даже если drone уже выше.
+        if self._in_climb and self._climb_z is not None:
+            target_alt = max(self._climb_z, pz)
+            dz = target_alt - pz                   # ≥ 0, никогда не убывает
+        else:
+            dz = tz - pz
         v_up    = max(-1.0, min(1.0, dz * 1.0))
 
         # ── DIAG (временно, для тюнинга VFH) ─────────────────────────────────

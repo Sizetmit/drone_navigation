@@ -38,6 +38,7 @@ setup(
             'position_monitor = uav_nav.position_monitor:main',
             'telemetry_logger = uav_nav.telemetry_logger:main',
             'waypoint_publisher = uav_nav.waypoint_publisher:main',
+            'odometry_watchdog = uav_nav.odometry_watchdog:main',
         ],
     },
 )

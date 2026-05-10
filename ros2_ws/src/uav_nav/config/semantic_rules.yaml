@@ -1,0 +1,75 @@
+# Семантические правила реакции local_planner на классы YOLO.
+#
+# inflation_radius         — радиус раздувания препятствия для VFH (м).
+# speed_factor             — множитель cruise_speed когда дрон ближе trigger_distance.
+#                            1.0 = без замедления; 0.5 = половина cruise.
+# trigger_distance         — на каком расстоянии от объекта начинается
+#                            замедление/расширенный отступ/3D-обход (м).
+# allow_vertical_avoidance — true: дрон может пролететь СВЕРХУ (если объект низкий).
+#                            false: только горизонтальный обход (person, неизвестные).
+# max_object_height        — ожидаемая высота объекта (м). Целевая Z-высота
+#                            при подъёме = max_object_height + safety_margin (1.0м).
+# priority                 — справочно (high/medium/low), на алгоритм не влияет.
+#
+# Имена классов должны совпадать с model.names в YOLO (COCO ID).
+# Класс default используется для всех классов, не перечисленных явно.
+
+semantic_rules:
+  person:
+    inflation_radius:         3.0
+    speed_factor:             0.4
+    trigger_distance:         6.0
+    allow_vertical_avoidance: false
+    max_object_height:        2.0
+    priority:                 high
+    description:              "Безопасное расстояние от человека"
+
+  car:
+    inflation_radius:         1.5
+    speed_factor:             1.0
+    trigger_distance:         3.0
+    allow_vertical_avoidance: true
+    max_object_height:        1.8
+    priority:                 medium
+    description:              "Стандартный обход транспорта"
+
+  truck:
+    inflation_radius:         1.5
+    speed_factor:             1.0
+    trigger_distance:         3.0
+    allow_vertical_avoidance: true
+    max_object_height:        3.0
+    priority:                 medium
+
+  bus:
+    inflation_radius:         1.5
+    speed_factor:             1.0
+    trigger_distance:         3.0
+    allow_vertical_avoidance: true
+    max_object_height:        3.5
+    priority:                 medium
+
+  bicycle:
+    inflation_radius:         1.5
+    speed_factor:             0.7
+    trigger_distance:         4.0
+    allow_vertical_avoidance: true
+    max_object_height:        1.5
+    priority:                 medium
+    description:              "Велосипедист может двигаться непредсказуемо"
+
+  motorcycle:
+    inflation_radius:         1.5
+    speed_factor:             0.8
+    trigger_distance:         4.0
+    allow_vertical_avoidance: true
+    max_object_height:        1.5
+    priority:                 medium
+
+  default:
+    inflation_radius:         1.0
+    speed_factor:             1.0
+    trigger_distance:         2.0
+    allow_vertical_avoidance: false
+    max_object_height:        5.0
+    priority:                 low

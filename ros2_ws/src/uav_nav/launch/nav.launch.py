@@ -96,9 +96,9 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'use_sim_time':     use_sim_time,
-            'cruise_speed':     3.0,
+            'cruise_speed':     2.0,
             'avoid_speed':      1.0,
-            'goal_radius':      0.7,
+            'goal_radius':      1.2,
             'safe_dist':        1.5,
             'person_inflation': 2.0,
         }],
@@ -113,6 +113,15 @@ def generate_launch_description():
         parameters=[{'use_sim_time': use_sim_time}],
     )
 
+    # ── 7. Watchdog скачков /odom (защита от крэшей SLAM) ────────────────────
+    odometry_watchdog = Node(
+        package='uav_nav',
+        executable='odometry_watchdog',
+        name='odometry_watchdog',
+        output='screen',
+        parameters=[{'use_sim_time': use_sim_time}],
+    )
+
     return LaunchDescription([
         use_sim_time_arg,
         flight_altitude_arg,
@@ -123,4 +132,5 @@ def generate_launch_description():
         obstacle_localizer,
         local_planner,
         telemetry_logger,
+        odometry_watchdog,
     ])
