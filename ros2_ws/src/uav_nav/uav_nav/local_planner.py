@@ -165,6 +165,9 @@ class LocalPlanner(Node):
         self._diag_counter:      int               = 0       # тротлинг диагностических логов
         self._sem_rx_counter:    int               = 0       # тротлинг SEMANTIC_RX логов
         self._yaw_history:       deque             = deque(maxlen=YAW_SMOOTH_N)
+        # Fallback при VFH-блокировке: пытаемся выйти из локального минимума
+        # подъёмом. _blocked_prev — для логирования только на изменении.
+        self._blocked_prev:      bool              = False
 
         # ── PX4 publishers ────────────────────────────────────────────────────
         self._pub_mode     = self.create_publisher(OffboardControlMode, '/fmu/in/offboard_control_mode', _PX4_QOS)
@@ -624,10 +627,21 @@ class LocalPlanner(Node):
         )
 
         if blocked:
-            self.get_logger().warn('VFH: все секторы заняты — зависаю')
-            self._pub_velocity(0.0, 0.0, 0.0, yaw)
-            self._yaw_history.clear()   # сброс истории при висении
+            # Вместо hover в локальном минимуме — пытаемся выйти подъёмом.
+            # depth-камера через 1-2с на новой высоте увидит свободные секторы
+            # (низкие объекты уйдут из ROI, небо даст inf). 0.6 м/с — мягкий
+            # темп, ~1м за 1.6с, не пугает PX4 EKF.
+            if not self._blocked_prev:
+                self.get_logger().warn(
+                    f'VFH: все секторы заняты → escape вверх (+0.6 м/с)'
+                )
+                self._blocked_prev = True
+            self._pub_velocity(0.0, 0.0, -0.6, yaw)   # NED v_d = -v_up
+            self._yaw_history.clear()
             return
+        if self._blocked_prev:
+            self.get_logger().info('VFH: секторы свободны → продолжаю миссию')
+            self._blocked_prev = False
 
         # ── Сглаживание yaw_cmd ───────────────────────────────────────────────
         # VFH каждый тик может выбирать соседний 5°-сектор → дрожь yaw.
