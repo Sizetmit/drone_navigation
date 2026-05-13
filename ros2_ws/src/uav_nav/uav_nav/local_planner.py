@@ -67,9 +67,12 @@ _FALLBACK_RULES: dict = {
 _VERT_SAFETY_MARGIN     = 1.0
 # конус впереди (рад), в котором препятствие считается "на пути". 30° = ±π/6.
 _VERT_CONE_HALF         = math.pi / 6.0
-# гистерезис деактивации climb-режима. После последнего candidate ждём N тиков (10 при 10Hz=1с)
-# прежде чем спускаться обратно — защита от мерцания YOLO между кадрами.
-_VERT_HOLD_TICKS        = 10
+# fallback-таймаут деактивации climb-режима. Основное условие выхода — пересечение
+# дрона за запомненным объектом по XY (см. _control_loop). Этот таймер срабатывает
+# только если объект пропал из памяти / детектора и пересечение так и не зафиксировано:
+# 50 тиков при 10Hz = 5с — достаточно чтобы пересечь pickup на cruise=2 м/с,
+# но не настолько, чтобы залипнуть навсегда.
+_VERT_HOLD_TICKS        = 50
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -142,9 +145,14 @@ class LocalPlanner(Node):
         self._last_slow_class:   str | None        = None
         # 3D обход: climb-режим. Когда впереди в конусе trigger_distance стоит
         # объект с allow_vertical_avoidance=true, дрон поднимается выше его max_height+margin.
+        # _climb_obj_x/y — XY запомненного объекта при первой детекции. Выход из climb
+        # по геометрии: дрон считается «пересёк объект», когда проекция вектора
+        # (drone-obj) на (target-obj) положительна (drone уже за obj относительно цели).
         self._in_climb:          bool              = False
         self._climb_z:           float | None      = None
         self._climb_class:       str | None        = None
+        self._climb_obj_x:       float | None      = None
+        self._climb_obj_y:       float | None      = None
         self._no_candidate_ticks: int              = 0
         self._depth_profile:     np.ndarray | None = None    # min глубина по столбцам
         self._cam_fx:            float | None      = None
@@ -293,18 +301,20 @@ class LocalPlanner(Node):
                 self._in_climb           = False
                 self._climb_z            = None
                 self._climb_class        = None
+                self._climb_obj_x        = None
+                self._climb_obj_y        = None
                 self._no_candidate_ticks = 0
                 self._last_slow_class    = None
         self._mission_state = new_state
 
     # ── 3D обход (вертикальный пролёт над низкими объектами) ──────────────────
 
-    def _compute_fly_over_z(
+    def _find_fly_over_candidate(
         self,
-        px: float, py: float, pz: float,
-        tx: float, ty: float, tz: float,
-    ) -> 'tuple[float | None, str | None]':
-        """Поиск кандидата на пролёт сверху.
+        px: float, py: float,
+        tx: float, ty: float,
+    ) -> 'dict | None':
+        """Поиск кандидата на пролёт сверху среди свежих детекций.
 
         Препятствие — кандидат если:
           1. allow_vertical=True
@@ -313,11 +323,10 @@ class LocalPlanner(Node):
 
         Из всех кандидатов выбираем тот, что требует наибольшую целевую высоту
         (target_z = max_height + safety_margin) — чтобы перелететь сразу всех.
-        Возвращает (target_z, class_id) или (None, None).
+        Возвращает {'x','y','target_z','class_id'} или None.
         """
         goal_angle = math.atan2(ty - py, tx - px)
-        best_z: float | None = None
-        best_cls: str | None = None
+        best: dict | None = None
         for o in self._semantic_obs:
             if not o.get('allow_vertical', False):
                 continue
@@ -331,10 +340,22 @@ class LocalPlanner(Node):
             if abs(diff) > _VERT_CONE_HALF:
                 continue
             target_z = float(o['max_height']) + _VERT_SAFETY_MARGIN
-            if best_z is None or target_z > best_z:
-                best_z = target_z
-                best_cls = o['class_id']
-        return best_z, best_cls
+            if best is None or target_z > best['target_z']:
+                best = {
+                    'x':         o['x'],
+                    'y':         o['y'],
+                    'target_z':  target_z,
+                    'class_id':  o['class_id'],
+                }
+        return best
+
+    def _reset_climb(self) -> None:
+        self._in_climb           = False
+        self._climb_z            = None
+        self._climb_class        = None
+        self._climb_obj_x        = None
+        self._climb_obj_y        = None
+        self._no_candidate_ticks = 0
 
     # ── Семантические правила и визуализация ──────────────────────────────────
 
@@ -661,28 +682,49 @@ class LocalPlanner(Node):
         # ── 3D обход: проверка на fly-over кандидата ─────────────────────────
         # Кандидат = низкое препятствие с allow_vertical=True в конусе ±30°
         # от направления на цель, в пределах trigger_distance.
-        fly_over_z, fly_over_cls = self._compute_fly_over_z(px, py, pz, tx, ty, tz)
-        if fly_over_z is not None:
+        candidate = self._find_fly_over_candidate(px, py, tx, ty)
+
+        # Геометрическое пересечение: если уже в climb и помним позицию объекта —
+        # дрон считается «за» объектом, когда проекция (drone-obj) на (target-obj)
+        # положительна. Это надёжнее таймера: подъём держится пока физически нужно,
+        # независимо от того, видит ли YOLO объект в этот момент.
+        crossed = False
+        if (self._in_climb and self._climb_obj_x is not None
+                and self._climb_obj_y is not None):
+            ox = self._climb_obj_x
+            oy = self._climb_obj_y
+            crossed = ((px - ox) * (tx - ox) + (py - oy) * (ty - oy)) > 0.0
+
+        if candidate is not None:
+            # Новая детекция — заходим в climb или обновляем lock.
             if not self._in_climb:
                 self.get_logger().info(
-                    f'3D AVOID: {fly_over_cls} впереди → подъём с {pz:.1f}м '
-                    f'до {fly_over_z:.1f}м'
+                    f'3D AVOID: {candidate["class_id"]} впереди '
+                    f'(obj=({candidate["x"]:.1f},{candidate["y"]:.1f})) → '
+                    f'подъём с {pz:.1f}м до {candidate["target_z"]:.1f}м'
                 )
                 self._in_climb = True
-            self._climb_z          = fly_over_z
-            self._climb_class      = fly_over_cls
+            self._climb_z            = candidate['target_z']
+            self._climb_class        = candidate['class_id']
+            self._climb_obj_x        = candidate['x']
+            self._climb_obj_y        = candidate['y']
             self._no_candidate_ticks = 0
-        else:
-            if self._in_climb:
+        elif self._in_climb:
+            # Нет нового кандидата впереди. Решение принимаем по геометрии.
+            if crossed:
+                self.get_logger().info(
+                    f'3D AVOID: {self._climb_class} пересечён по XY → '
+                    f'возврат к высоте {tz:.1f}м'
+                )
+                self._reset_climb()
+            else:
                 self._no_candidate_ticks += 1
                 if self._no_candidate_ticks >= _VERT_HOLD_TICKS:
                     self.get_logger().info(
-                        f'3D AVOID: clear, возврат к высоте {tz:.1f}м'
+                        f'3D AVOID: fallback-timeout {_VERT_HOLD_TICKS}т без '
+                        f'пересечения, отпускаю climb'
                     )
-                    self._in_climb           = False
-                    self._climb_z            = None
-                    self._climb_class        = None
-                    self._no_candidate_ticks = 0
+                    self._reset_climb()
 
         # Целевая Z: либо штатная (waypoint.z), либо climb_z с защитой от спуска.
         # Пока активен climb — не опускаемся ниже climb_z даже если drone уже выше.
