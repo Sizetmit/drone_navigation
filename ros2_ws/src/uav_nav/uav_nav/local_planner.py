@@ -67,6 +67,11 @@ _FALLBACK_RULES: dict = {
 _VERT_SAFETY_MARGIN     = 1.0
 # конус впереди (рад), в котором препятствие считается "на пути". 30° = ±π/6.
 _VERT_CONE_HALF         = math.pi / 6.0
+# полуширина коридора (м) вокруг прямой drone→target — дополнительный триггер
+# 3D AVOID для объектов, выпавших из конуса из-за бокового смещения дрона
+# (например после обхода person дрон сместился по Y и pickup оказался "сбоку"
+# но всё ещё на пути). 2.5м покрывает типичный дрейф global_planner.
+_VERT_CORRIDOR_HALF     = 2.5
 # fallback-таймаут деактивации climb-режима. Основное условие выхода — пересечение
 # дрона за запомненным объектом по XY (см. _control_loop). Этот таймер срабатывает
 # только если объект пропал из памяти / детектора и пересечение так и не зафиксировано:
@@ -316,16 +321,22 @@ class LocalPlanner(Node):
     ) -> 'dict | None':
         """Поиск кандидата на пролёт сверху среди свежих детекций.
 
-        Препятствие — кандидат если:
-          1. allow_vertical=True
-          2. дистанция в XY ≤ trigger_distance (своя для каждого класса)
-          3. лежит в конусе ±_VERT_CONE_HALF от направления "к цели"
+        Препятствие — кандидат если allow_vertical=True, дистанция в XY
+        ≤ trigger_distance и выполнено ОДНО из:
+          A. конус ±_VERT_CONE_HALF от направления "к цели" (прямо впереди);
+          B. коридор ±_VERT_CORRIDOR_HALF вокруг прямой drone→target и объект
+             впереди (along-проекция > 0) — покрывает случаи, когда дрон
+             сместился вбок относительно прямой на цель, и объект оказался
+             "сбоку" в углах, но всё ещё на пути.
 
         Из всех кандидатов выбираем тот, что требует наибольшую целевую высоту
         (target_z = max_height + safety_margin) — чтобы перелететь сразу всех.
         Возвращает {'x','y','target_z','class_id'} или None.
         """
         goal_angle = math.atan2(ty - py, tx - px)
+        path_dx = tx - px
+        path_dy = ty - py
+        path_len = math.hypot(path_dx, path_dy)
         best: dict | None = None
         for o in self._semantic_obs:
             if not o.get('allow_vertical', False):
@@ -337,7 +348,13 @@ class LocalPlanner(Node):
                 continue
             ang = math.atan2(dy, dx)
             diff = (ang - goal_angle + math.pi) % (2.0 * math.pi) - math.pi
-            if abs(diff) > _VERT_CONE_HALF:
+            in_cone = abs(diff) <= _VERT_CONE_HALF
+            in_corridor = False
+            if path_len > 1e-3:
+                along = (dx * path_dx + dy * path_dy) / path_len
+                perp  = abs(dx * path_dy - dy * path_dx) / path_len
+                in_corridor = (along > 0.0) and (perp <= _VERT_CORRIDOR_HALF)
+            if not (in_cone or in_corridor):
                 continue
             target_z = float(o['max_height']) + _VERT_SAFETY_MARGIN
             if best is None or target_z > best['target_z']:
