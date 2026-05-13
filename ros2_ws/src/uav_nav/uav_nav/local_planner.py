@@ -78,6 +78,11 @@ _VERT_CORRIDOR_HALF     = 2.5
 # 50 тиков при 10Hz = 5с — достаточно чтобы пересечь pickup на cruise=2 м/с,
 # но не настолько, чтобы залипнуть навсегда.
 _VERT_HOLD_TICKS        = 50
+# Допуск (м) для проверки «дрон достиг climb-высоты». Пока pz < climb_z - tol,
+# проверка пересечения XY игнорируется — иначе YOLO-jitter позиции объекта
+# каждый кадр сдвигает obj_x вперёд, dot-product мгновенно становится >0,
+# и climb обрывается до физического подъёма.
+_VERT_HEIGHT_TOLERANCE  = 0.4
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -715,12 +720,17 @@ class LocalPlanner(Node):
         # от направления на цель, в пределах trigger_distance.
         candidate = self._find_fly_over_candidate(px, py, tx, ty)
 
-        # Геометрическое пересечение: если уже в climb и помним позицию объекта —
-        # дрон считается «за» объектом, когда проекция (drone-obj) на (target-obj)
-        # положительна. Это надёжнее таймера: подъём держится пока физически нужно,
-        # независимо от того, видит ли YOLO объект в этот момент.
+        # Геометрическое пересечение: если уже в climb, помним позицию объекта
+        # И дрон достиг climb-высоты — считаем дрон «за» объектом по проекции
+        # (drone-obj)·(target-obj). Высотный гейт убирает «дёрганье» от
+        # YOLO-jitter: при шуме позиции car (26.6→26.8→28.4) dot моментально
+        # становился >0 на каждой новой детекции, climb прерывался до того,
+        # как дрон физически поднялся. Допуск 0.4м — в пределах z-noise.
         crossed = False
-        if (self._in_climb and self._climb_obj_x is not None
+        height_reached = (self._climb_z is not None
+                          and pz >= self._climb_z - _VERT_HEIGHT_TOLERANCE)
+        if (self._in_climb and height_reached
+                and self._climb_obj_x is not None
                 and self._climb_obj_y is not None):
             ox = self._climb_obj_x
             oy = self._climb_obj_y
