@@ -128,7 +128,7 @@ def main(args=None):
             bgr = arr
 
         # --- Инференс ---
-        results = model(bgr, verbose=False, conf=conf_thresh)
+        results = model(bgr, verbose=False, conf=conf_thresh, classes = [0,2,7,29])
         boxes = results[0].boxes
 
         # --- Detection2DArray ---
