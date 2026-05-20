@@ -65,13 +65,16 @@ _FALLBACK_RULES: dict = {
 # safety margin (м) над max_object_height — финальная Z цель = max_height + margin.
 # 1.0м даёт запас от шумов высоты, обтекания и неточности 3D детекций.
 _VERT_SAFETY_MARGIN     = 1.0
-# конус впереди (рад), в котором препятствие считается "на пути". 30° = ±π/6.
-_VERT_CONE_HALF         = math.pi / 6.0
-# полуширина коридора (м) вокруг прямой drone→target — дополнительный триггер
-# 3D AVOID для объектов, выпавших из конуса из-за бокового смещения дрона
-# (например после обхода person дрон сместился по Y и pickup оказался "сбоку"
-# но всё ещё на пути). 2.5м покрывает типичный дрейф global_planner.
-_VERT_CORRIDOR_HALF     = 2.5
+# Запас (м) сверх inflation для гейта триггера climb. Объект кандидат на пролёт
+# только если его перпендикуляр до прямой drone→target ≤ inflation + margin.
+# Иначе 2D-обход дешевле и climb не нужен (раньше climb запускался по конусу
+# ±30° + коридору ±2.5м — слишком жадно, срабатывал на боковые объекты).
+_CLIMB_GATE_MARGIN      = 0.5
+# Запас (м) на длину объекта при выходе из climb. Дрон считается «перелетел»
+# только когда его проекция за центр YOLO-bbox объекта > clearance. Без этого
+# длинная машина/пикап теряют climb на середине, дрон начинает снижаться над
+# задней половиной → петляние.
+_CLIMB_TAIL_CLEARANCE   = 2.5
 # fallback-таймаут деактивации climb-режима. Основное условие выхода — пересечение
 # дрона за запомненным объектом по XY (см. _control_loop). Этот таймер срабатывает
 # только если объект пропал из памяти / детектора и пересечение так и не зафиксировано:
@@ -170,6 +173,10 @@ class LocalPlanner(Node):
         self._diag_counter:      int               = 0       # тротлинг диагностических логов
         self._sem_rx_counter:    int               = 0       # тротлинг SEMANTIC_RX логов
         self._yaw_history:       deque             = deque(maxlen=YAW_SMOOTH_N)
+        # Hysteresis на raw VFH yaw_cmd: если |new - last| < threshold, держим
+        # last. Подавляет дрожь от выбора соседнего 5°-сектора в загромождённой
+        # сцене (yaw_history-усреднения по 3 тикам не хватает).
+        self._last_vfh_yaw:      float | None      = None
         # Fallback при VFH-блокировке: пытаемся выйти из локального минимума
         # подъёмом. _blocked_prev — для логирования только на изменении.
         self._blocked_prev:      bool              = False
@@ -310,6 +317,7 @@ class LocalPlanner(Node):
             # выдать ложный "3D AVOID: clear" в начале новой.
             if new_state != 'MISSION':
                 self._yaw_history.clear()
+                self._last_vfh_yaw       = None
                 self._target_acked       = False
                 self._in_climb           = False
                 self._climb_z            = None
@@ -330,21 +338,20 @@ class LocalPlanner(Node):
         """Поиск кандидата на пролёт сверху среди свежих детекций.
 
         Препятствие — кандидат если allow_vertical=True, дистанция в XY
-        ≤ trigger_distance и выполнено ОДНО из:
-          A. конус ±_VERT_CONE_HALF от направления "к цели" (прямо впереди);
-          B. коридор ±_VERT_CORRIDOR_HALF вокруг прямой drone→target и объект
-             впереди (along-проекция > 0) — покрывает случаи, когда дрон
-             сместился вбок относительно прямой на цель, и объект оказался
-             "сбоку" в углах, но всё ещё на пути.
+        ≤ trigger_distance, объект впереди по курсу (along>0) и его перпендикуляр
+        до прямой drone→target ≤ inflation + _CLIMB_GATE_MARGIN. То есть объект
+        реально перегораживает путь; если он рядом, но сбоку — 2D-обход дешевле
+        и climb не запускается.
 
         Из всех кандидатов выбираем тот, что требует наибольшую целевую высоту
         (target_z = max_height + safety_margin) — чтобы перелететь сразу всех.
         Возвращает {'x','y','target_z','class_id'} или None.
         """
-        goal_angle = math.atan2(ty - py, tx - px)
         path_dx = tx - px
         path_dy = ty - py
         path_len = math.hypot(path_dx, path_dy)
+        if path_len < 1e-3:
+            return None
         best: dict | None = None
         for o in self._semantic_obs:
             if not o.get('allow_vertical', False):
@@ -354,15 +361,10 @@ class LocalPlanner(Node):
             dist = math.hypot(dx, dy)
             if dist < 1e-3 or dist > o['trigger_distance']:
                 continue
-            ang = math.atan2(dy, dx)
-            diff = (ang - goal_angle + math.pi) % (2.0 * math.pi) - math.pi
-            in_cone = abs(diff) <= _VERT_CONE_HALF
-            in_corridor = False
-            if path_len > 1e-3:
-                along = (dx * path_dx + dy * path_dy) / path_len
-                perp  = abs(dx * path_dy - dy * path_dx) / path_len
-                in_corridor = (along > 0.0) and (perp <= _VERT_CORRIDOR_HALF)
-            if not (in_cone or in_corridor):
+            along = (dx * path_dx + dy * path_dy) / path_len
+            perp  = abs(dx * path_dy - dy * path_dx) / path_len
+            gate_radius = float(o['inflation']) + _CLIMB_GATE_MARGIN
+            if along <= 0.0 or perp > gate_radius:
                 continue
             target_z = float(o['max_height']) + _VERT_SAFETY_MARGIN
             if best is None or target_z > best['target_z']:
@@ -648,6 +650,49 @@ class LocalPlanner(Node):
             self.get_logger().info('VFH: секторы свободны → продолжаю миссию')
             self._blocked_prev = False
 
+        # near_obstacle и sem_near нужны до hysteresis (выключить его в AVOID
+        # и возле семантики) и до выбора yaw для climb.
+        safe = float(self.get_parameter('safe_dist').value)
+        near_obstacle = (
+            depth_profile is not None
+            and np.nanmin(depth_profile) < safe * NEAR_OBS_FACTOR
+        )
+        sem_near = any(
+            math.hypot(o['x'] - px, o['y'] - py) < o['trigger_distance']
+            for o in self._semantic_obs
+        )
+
+        # Уже на высоте climb (дрон НАД объектом): депт-камера видит землю и
+        # машины внизу, но мы выше → доверяем что путь свободен. Летим строго
+        # к цели по прямой, игнорируя VFH (дёргается на тени земли) и AVOID-
+        # переключение скорости. В фазе ПОДЪЁМА (in_climb но ещё не на высоте)
+        # — yaw на цель только если VFH согласен (защита от реальных препятствий
+        # на пути подъёма).
+        height_reached = (self._climb_z is not None
+                          and pz >= self._climb_z - _VERT_HEIGHT_TOLERANCE)
+        in_climb_at_height = self._in_climb and height_reached
+        if in_climb_at_height:
+            yaw_cmd = math.atan2(ty - py, tx - px)
+        elif self._in_climb:
+            goal_heading = math.atan2(ty - py, tx - px)
+            vfh_diff = abs((yaw_cmd - goal_heading + math.pi) % (2.0 * math.pi) - math.pi)
+            if vfh_diff < math.radians(25.0):
+                yaw_cmd = goal_heading
+
+        # ── Hysteresis на raw VFH yaw ────────────────────────────────────────
+        # Если новый yaw отличается от прошлого <8° — держим прошлый. Откл. в
+        # AVOID, в climb, и когда любой семантический объект в своём
+        # trigger_distance — иначе дрон не реагирует на person которого VFH
+        # видит только семантически (депт-камера ещё не успела засечь).
+        if (self._last_vfh_yaw is not None
+                and not near_obstacle
+                and not sem_near
+                and not self._in_climb):
+            delta = (yaw_cmd - self._last_vfh_yaw + math.pi) % (2.0 * math.pi) - math.pi
+            if abs(delta) < math.radians(8.0):
+                yaw_cmd = self._last_vfh_yaw
+        self._last_vfh_yaw = yaw_cmd
+
         # ── Сглаживание yaw_cmd ───────────────────────────────────────────────
         # VFH каждый тик может выбирать соседний 5°-сектор → дрожь yaw.
         # Среднее последних N значений через atan2(Σsin, Σcos) — корректно
@@ -658,13 +703,14 @@ class LocalPlanner(Node):
         yaw_smoothed = math.atan2(sin_sum, cos_sum)
 
         # ── Скорость ──────────────────────────────────────────────────────────
-        safe = float(self.get_parameter('safe_dist').value)
-        near_obstacle = (
-            depth_profile is not None
-            and np.nanmin(depth_profile) < safe * NEAR_OBS_FACTOR
-        )
-        base_speed = (float(self.get_parameter('avoid_speed').value) if near_obstacle
-                      else float(self.get_parameter('cruise_speed').value))
+        # На высоте climb игнорируем near_obstacle — депт-камера видит землю и
+        # машины, но мы выше них; иначе base_speed скакал бы cruise↔avoid и
+        # давал «прыжки» дрону.
+        if in_climb_at_height:
+            base_speed = float(self.get_parameter('cruise_speed').value)
+        else:
+            base_speed = (float(self.get_parameter('avoid_speed').value) if near_obstacle
+                          else float(self.get_parameter('cruise_speed').value))
 
         # Семантическое замедление: ищем ближайшее препятствие со speed_factor < 1.0
         # внутри его собственного trigger_distance. Линейная интерполяция от
@@ -734,7 +780,16 @@ class LocalPlanner(Node):
                 and self._climb_obj_y is not None):
             ox = self._climb_obj_x
             oy = self._climb_obj_y
-            crossed = ((px - ox) * (tx - ox) + (py - oy) * (ty - oy)) > 0.0
+            # Проекция drone-обj на направление obj→target. Положительная →
+            # дрон ЗА центром объекта. Выход требует проекция > TAIL_CLEARANCE,
+            # чтобы перелетать всю длину машины/пикапа, а не до её середины.
+            to_tgt_x = tx - ox
+            to_tgt_y = ty - oy
+            to_tgt_len = math.hypot(to_tgt_x, to_tgt_y)
+            if to_tgt_len > 1e-3:
+                along_proj = ((px - ox) * to_tgt_x
+                              + (py - oy) * to_tgt_y) / to_tgt_len
+                crossed = along_proj > _CLIMB_TAIL_CLEARANCE
 
         if candidate is not None:
             # Новая детекция — заходим в climb или обновляем lock.
@@ -776,6 +831,12 @@ class LocalPlanner(Node):
             dz = tz - pz
         v_up    = max(-1.0, min(1.0, dz * 1.0))
 
+        # Стоп снижения если впереди препятствие: иначе дрон снижается прямо
+        # на капот пикапа и петляет горизонтально между «обходом» и «попаданием
+        # в зону объекта». Сначала проходим горизонтально, потом снижаемся.
+        if v_up < -0.2 and near_obstacle:
+            v_up = 0.0
+
         # ── DIAG (временно, для тюнинга VFH) ─────────────────────────────────
         # Логируем 2 Hz (каждый 5-й тик 10-Hz цикла). Удалить когда параметры
         # safe_dist/avoid_speed выставлены под сцену.
@@ -799,6 +860,19 @@ class LocalPlanner(Node):
             )
 
         self._pub_velocity(v_north, v_east, -v_up, yaw_smoothed)
+
+        # ── DIAG climb (2Hz): чтобы видеть на тесте, что во время подъёма
+        # yaw_pub ≈ heading_to_goal, v_pub знаки корректны, climb_z и pz сходятся.
+        if self._in_climb and self._diag_counter % 5 == 0:
+            heading_goal_deg = math.degrees(math.atan2(ty - py, tx - px))
+            self.get_logger().info(
+                f'[CLIMB] enu_pos=({px:.1f},{py:.1f},{pz:.1f}) '
+                f'enu_tgt=({tx:.1f},{ty:.1f},{tz:.1f}) '
+                f'climb_z={self._climb_z:.1f} '
+                f'heading_goal={heading_goal_deg:.0f}° '
+                f'yaw_pub={math.degrees(yaw_smoothed):.0f}° '
+                f'v_pub(n,e,d)=({v_north:.2f},{v_east:.2f},{-v_up:.2f})'
+            )
 
 
 def main(args=None):
