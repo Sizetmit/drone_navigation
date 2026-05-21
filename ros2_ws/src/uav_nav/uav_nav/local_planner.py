@@ -605,17 +605,20 @@ class LocalPlanner(Node):
         return along > _GEOM_TAIL_CLEARANCE
 
     def _person_ahead(self, px: float, py: float, goal_angle: float) -> bool:
-        """True если в семантике есть person в его trigger_distance и в конусе
-        ±_VERT_CONE_HALF от направления на цель. Используется как жёсткий запрет
-        вертикального обхода: над людьми мы никогда не пролетаем, даже если
-        depth-оценка говорит «низкий объект»."""
+        """True если в семантике есть person в его inflation_radius (сфера
+        отчуждения) и в конусе ±_VERT_CONE_HALF от направления на цель.
+        Используется как жёсткий запрет вертикального обхода: над людьми мы
+        не пролетаем. Раньше использовался trigger_distance=6м — слишком
+        широко, climb запрещался когда person ещё далеко. inflation=3м это
+        реальная зона запрета (см. semantic_rules.yaml)."""
         for o in self._semantic_obs:
             if o.get('class_id') != 'person':
                 continue
             dx = o['x'] - px
             dy = o['y'] - py
             dist = math.hypot(dx, dy)
-            if dist < 1e-3 or dist > o['trigger_distance']:
+            radius = o.get('inflation', o['trigger_distance'])
+            if dist < 1e-3 or dist > radius:
                 continue
             ang = math.atan2(dy, dx)
             diff = (ang - goal_angle + math.pi) % (2.0 * math.pi) - math.pi
@@ -626,18 +629,18 @@ class LocalPlanner(Node):
     def _forbidden_class_ahead(self, px: float, py: float,
                                 goal_angle: float) -> 'str | None':
         """Возвращает class_id первого semantic obs с allow_vertical_avoidance=
-        false в trigger_distance и конусе ±_VERT_CONE_HALF от goal_angle.
-        Используется per-tick во время активного geometric climb: если объект
-        запрещённого класса появился впереди (person сбоку, default-класс) —
-        немедленный abort climb с принудительным спуском к flight_altitude.
-        Возвращает None если таких нет."""
+        false в inflation_radius (сфера отчуждения) и конусе ±_VERT_CONE_HALF
+        от goal_angle. Использует inflation, а не trigger_distance — иначе
+        emergency abort срабатывал когда person в 6м, прерывая climb когда
+        ещё рано спускаться. 3м (inflation для person) — реальная зона."""
         for o in self._semantic_obs:
             if o.get('allow_vertical', False):
                 continue
             dx = o['x'] - px
             dy = o['y'] - py
             dist = math.hypot(dx, dy)
-            if dist < 1e-3 or dist > o['trigger_distance']:
+            radius = o.get('inflation', o['trigger_distance'])
+            if dist < 1e-3 or dist > radius:
                 continue
             ang = math.atan2(dy, dx)
             diff = (ang - goal_angle + math.pi) % (2.0 * math.pi) - math.pi
@@ -1002,11 +1005,21 @@ class LocalPlanner(Node):
         geom_obs_y:      float | None = None
         on_path:         bool         = False
         if not person_veto and depth_angles_arr is not None:
-            est = self._estimate_sector_obstacle(yaw_smoothed, pz, depth_angles_arr)
+            # В активном geom climb depth-сектор берётся по ФИКСИРОВАННОМУ
+            # pub_yaw (направление полёта), не по VFH yaw_smoothed. Иначе при
+            # близкой машине VFH дёргает yaw_smoothed на ±70°, depth ищет
+            # препятствие вбок и не видит следующую машину впереди → handoff
+            # не срабатывает → drone опускается между машинами.
+            if (self._in_climb and self._climb_source == 'geometric'
+                    and self._climb_pub_yaw is not None):
+                lookup_yaw = self._climb_pub_yaw
+            else:
+                lookup_yaw = yaw_smoothed
+            est = self._estimate_sector_obstacle(lookup_yaw, pz, depth_angles_arr)
             if est is not None:
                 geom_obs_dist, geom_obs_height = est
-                geom_obs_x = px + geom_obs_dist * math.cos(yaw_smoothed)
-                geom_obs_y = py + geom_obs_dist * math.sin(yaw_smoothed)
+                geom_obs_x = px + geom_obs_dist * math.cos(lookup_yaw)
+                geom_obs_y = py + geom_obs_dist * math.sin(lookup_yaw)
                 on_path = self._obstacle_on_path(px, py, geom_obs_x, geom_obs_y)
                 # Class-veto: рядом с геом-точкой есть semantic obs, чьё правило
                 # запрещает вертикальный обход (person, default/unknown). Тогда
@@ -1130,7 +1143,6 @@ class LocalPlanner(Node):
                     )
                     self._climb_obj_x          = geom_obs_x
                     self._climb_obj_y          = geom_obs_y
-                    self._climb_yaw_at_trigger = yaw_smoothed
                     if geom_climb_z > (self._climb_z or 0.0):
                         self._climb_z = geom_climb_z
                     la_freeze = self._lookahead_target(px, py)
@@ -1138,6 +1150,11 @@ class LocalPlanner(Node):
                         self._climb_pub_yaw = math.atan2(
                             la_freeze[1] - py, la_freeze[0] - px
                         )
+                    # release-check yaw синхронизируется с pub_yaw —
+                    # along-проекция считается вдоль курса полёта.
+                    self._climb_yaw_at_trigger = (self._climb_pub_yaw
+                                                  if self._climb_pub_yaw is not None
+                                                  else yaw_smoothed)
                 else:
                     self.get_logger().info(
                         f'3D AVOID (geom): обогнал препятствие на '
@@ -1162,7 +1179,6 @@ class LocalPlanner(Node):
                 self._in_climb              = True
                 self._climb_source          = 'geometric'
                 self._climb_class           = 'geom'
-                self._climb_yaw_at_trigger  = yaw_smoothed
                 self._climb_obj_x           = geom_obs_x
                 self._climb_obj_y           = geom_obs_y
                 self._climb_z               = geom_climb_z
@@ -1173,6 +1189,9 @@ class LocalPlanner(Node):
                     )
                 else:
                     self._climb_pub_yaw = goal_angle
+                # release-check yaw синхронизирован с pub_yaw — along-проекция
+                # считается вдоль курса полёта, не VFH yaw_smoothed.
+                self._climb_yaw_at_trigger  = self._climb_pub_yaw
             else:
                 # Уже в semantic climb, геометрия видит препятствие выше —
                 # подстрахуемся, поднимем climb_z. obj_xy/source не трогаем.
