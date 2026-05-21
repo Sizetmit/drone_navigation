@@ -273,13 +273,13 @@ class LocalPlanner(Node):
         # Сбрасывается когда _descent_hold_ticks_remaining=0 И pz<=tz+tol.
         self._in_descent_hold:           bool      = False
         self._descent_hold_ticks_remaining: int    = 0
-        # Anchor yaw для descent-hold с 90° gate. Инициализируется в _reset_climb
-        # из _climb_pub_yaw (geom release) или goal_angle на первом тике descent
-        # (sem release). Обновляется на goal_angle каждый тик ТОЛЬКО если новый
-        # угол в пределах ±90° от anchor. Блокирует кратковременные 180°-флипы
-        # goal_angle когда drone проскочил близкий current_target — без этого
-        # drone разворачивался назад на 1-2 тика пока mission_flight не выдаст
-        # следующий waypoint, потом разворачивался обратно.
+        # Anchor yaw для semantic climb и descent-hold. Устанавливается ОДИН РАЗ
+        # при активации climb (sem или geom) и держится frozen через весь
+        # climb+descent. Не обновляется per-tick — иначе drone разворачивается
+        # при смене current_target. Для sem climb anchor = goal_angle на момент
+        # trigger (drone двигался forward к препятствию, направление гарантированно
+        # правильное). Для geom climb anchor = _climb_pub_yaw (LOS-direction).
+        # Очищается при выходе из descent-hold (cruise).
         self._descent_anchor_yaw: float | None = None
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
@@ -515,15 +515,15 @@ class LocalPlanner(Node):
         return best
 
     def _reset_climb(self) -> None:
-        # Активируем descent-hold: pub_yaw держится на anchor (с 90° gate) пока
-        # таймер не истечёт И drone не опустится. Anchor стартует с climb_pub_yaw
-        # (для geom release — стабильное направление полёта во время climb)
-        # либо None (для sem release — на первом тике descent инициализируется
-        # текущим goal_angle).
+        # Активируем descent-hold: pub_yaw держится на FROZEN anchor пока
+        # таймер не истечёт И drone не опустится. Anchor УЖЕ установлен в
+        # момент активации climb (см. блоки sem/geom activation в _control_loop)
+        # — здесь НЕ трогаем, чтобы yaw не скакал на переходе climb→descent.
+        # Если anchor None (редкий edge case — climb стартовал без waypoints),
+        # descent_hold всё равно сработает, pub_yaw возьмёт goal_angle на лету.
         if self._in_climb:
             self._in_descent_hold = True
             self._descent_hold_ticks_remaining = _DESCENT_HOLD_MIN_TICKS
-            self._descent_anchor_yaw = self._climb_pub_yaw
         self._in_climb              = False
         self._climb_z               = None
         self._climb_class           = None
@@ -1247,6 +1247,11 @@ class LocalPlanner(Node):
                 )
                 self._in_climb     = True
                 self._climb_source = 'semantic'
+                # Зафиксировать anchor для facing direction на весь climb+descent.
+                # goal_angle в момент trigger — drone двигался forward к препятствию,
+                # current_target впереди, направление правильное. Не обновляем
+                # дальше — иначе drone крутится при смене current_target.
+                self._descent_anchor_yaw = goal_angle
             self._climb_z            = candidate['target_z']
             self._climb_class        = candidate['class_id']
             self._climb_obj_x        = candidate['x']
@@ -1380,6 +1385,9 @@ class LocalPlanner(Node):
                 # release-check yaw синхронизирован с pub_yaw — along-проекция
                 # считается вдоль курса полёта, не VFH yaw_smoothed.
                 self._climb_yaw_at_trigger  = self._climb_pub_yaw
+                # Зафиксировать anchor для facing direction в последующем descent.
+                # Берём _climb_pub_yaw (LOS-направление полёта в момент trigger).
+                self._descent_anchor_yaw    = self._climb_pub_yaw
             else:
                 # Уже в semantic climb, геометрия видит препятствие выше —
                 # подстрахуемся, поднимем climb_z. obj_xy/source не трогаем.
@@ -1462,35 +1470,24 @@ class LocalPlanner(Node):
             pub_v_east  = speed * math.cos(pub_yaw)
             pub_v_north = speed * math.sin(pub_yaw)
         elif self._in_climb:
-            # Semantic climb: лицо на anchor с 90° gate, а не на yaw_smoothed
-            # от VFH. VFH у края препятствия выбирает backward sector →
-            # drone разворачивается. Anchor (инициализируется goal_angle на
-            # первом тике) сохраняет курс, обновляясь только при малых
-            # изменениях direction. Velocity от VFH — обход работает.
-            if self._descent_anchor_yaw is None:
-                self._descent_anchor_yaw = goal_angle
-            diff = (goal_angle - self._descent_anchor_yaw + math.pi) \
-                   % (2.0 * math.pi) - math.pi
-            if abs(diff) < math.pi / 2.0:
-                self._descent_anchor_yaw = goal_angle
-            pub_yaw = self._descent_anchor_yaw
+            # Semantic climb: лицо на FROZEN anchor (установлен в момент trigger
+            # в блоке semantic activation). Не обновляем — иначе drone крутится
+            # на каждом изменении goal_angle (current_target advance). Velocity
+            # от VFH — обход работает. Anchor=None — fallback на goal_angle.
+            pub_yaw = (self._descent_anchor_yaw
+                       if self._descent_anchor_yaw is not None
+                       else goal_angle)
             pub_v_east  = v_east
             pub_v_north = v_north
         elif self._in_descent_hold:
-            # Спуск после release/abort climb: pub_yaw = anchor (snapshot
-            # направления полёта + 90° gate против 180°-флипов goal_angle).
-            # Goal_angle = atan2(ty-py, tx-px) кратковременно flippается
-            # назад когда drone проскочил current_target (waypoint близко,
-            # вектор меняет знак на 1-2 тика). Anchor с gate отвергает такой
-            # flip и держит forward направление, потом обновляется на
-            # следующий далёкий waypoint когда mission_flight его публикует.
-            if self._descent_anchor_yaw is None:
-                self._descent_anchor_yaw = goal_angle
-            diff = (goal_angle - self._descent_anchor_yaw + math.pi) \
-                   % (2.0 * math.pi) - math.pi
-            if abs(diff) < math.pi / 2.0:
-                self._descent_anchor_yaw = goal_angle
-            pub_yaw = self._descent_anchor_yaw
+            # Спуск после release/abort climb: pub_yaw = FROZEN anchor из
+            # момента активации climb (drone двигался forward — направление
+            # гарантированно правильное). Не обновляем — иначе goal_angle
+            # 180°-флипается когда drone проскочил current_target → drone
+            # разворачивается → петля. Anchor=None — fallback на goal_angle.
+            pub_yaw = (self._descent_anchor_yaw
+                       if self._descent_anchor_yaw is not None
+                       else goal_angle)
             pub_v_east  = v_east
             pub_v_north = v_north
         else:
