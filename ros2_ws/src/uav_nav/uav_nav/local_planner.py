@@ -539,24 +539,34 @@ class LocalPlanner(Node):
         с world_z ≥ pz − margin на расстоянии ≤ target_dist. То есть «по
         прямой к точке на target_dist что-то торчит выше нашей высоты».
         Используется для runtime LOS-проверки поверх низких препятствий.
-        Возвращает False если данных нет (трактуем как «не блокировано»)."""
+        КОНСЕРВАТИВНО: если данных нет (камера не покрывает направление,
+        нет depth-кадра, FOV не покрывает yaw) — возвращаем True (blocked).
+        Без этого LOS возвращал «свободно» для направлений назад дрона и
+        выбирал назад как валидную цель."""
         img = self._depth_image
         fy  = self._cam_fy
         cy_ = self._cam_cy
         if img is None or fy is None or cy_ is None:
-            return False
+            return True
         if depth_angles is None or len(depth_angles) != img.shape[1]:
-            return False
+            return True
         diff = (depth_angles - yaw + math.pi) % (2.0 * math.pi) - math.pi
         col_mask = np.abs(diff) <= _GEOM_SECTOR_HALF
         if not col_mask.any():
-            return False
+            return True
         sub = img[:, col_mask]                              # H × M
-        valid = np.isfinite(sub) & (sub <= target_dist)
-        if not valid.any():
+        finite = np.isfinite(sub)
+        if not finite.any():
+            # Все пиксели NaN — depth-камера ничего не видит в направлении
+            # (за пределами sensor range или вне FOV). Считаем blocked.
+            return True
+        within = finite & (sub <= target_dist)
+        if not within.any():
+            # Есть финитные пиксели, но все за target_dist — на пути до цели
+            # ничего нет, путь свободен.
             return False
         rows = np.arange(sub.shape[0], dtype=np.float64)[:, None]
-        d_face  = np.where(valid, sub, np.nan)
+        d_face  = np.where(within, sub, np.nan)
         world_z = pz - (rows - cy_) * d_face / fy
         world_z = np.where(world_z > _GEOM_GROUND_THRESHOLD, world_z, np.nan)
         if not np.isfinite(world_z).any():
@@ -567,21 +577,36 @@ class LocalPlanner(Node):
     def _los_climb_target(self, px: float, py: float, pz: float,
                           depth_angles: np.ndarray,
                           margin: float) -> 'tuple[float, float] | None':
-        """Runtime LOS-выбор цели для climb. Пробегает waypoints с конца,
-        возвращает (yaw, dist) самой ДАЛЬНЕЙ точки, до которой по прямой нет
-        препятствий выше pz − margin (т.е. дрон пролетит над ними).
-        Возвращает None если waypoints пусты или ничего не подходит."""
+        """Runtime LOS-выбор цели для climb. Пробегает waypoints от самой
+        дальней до ближайшей-к-drone, возвращает (yaw, dist) первой точки,
+        до которой по прямой нет препятствий выше pz − margin.
+        ВПЕРЁД ПО ПУТИ: итерируем только от end до closest_index (а не до 0)
+        — иначе при перестроении path с возвратом или старой стартовой
+        точкой last waypoint оказывается позади дрона, LOS даёт направление
+        назад, дрон летит в обратную сторону. Возвращает None если ничего
+        не проходит."""
         wps = self._waypoints
         if not wps:
             return None
-        for wx, wy, _ in reversed(wps):
+        # Ближайший к drone waypoint — стартовая граница «вперёд».
+        best_i = 0
+        best_d2 = float('inf')
+        for i, (wx, wy, _) in enumerate(wps):
+            d2 = (wx - px) ** 2 + (wy - py) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_i = i
+        # От конца к best_i — самую дальнюю «вперёд» проверяем первой.
+        for i in range(len(wps) - 1, best_i - 1, -1):
+            wx, wy, _ = wps[i]
             dx = wx - px
             dy = wy - py
             dist = math.hypot(dx, dy)
             if dist < 1.0:
                 continue
             yaw_to = math.atan2(dy, dx)
-            if not self._path_blocked_above(yaw_to, dist, pz, depth_angles, margin):
+            if not self._path_blocked_above(yaw_to, dist, pz,
+                                             depth_angles, margin):
                 return yaw_to, dist
         return None
 
