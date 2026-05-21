@@ -108,6 +108,11 @@ _LOOKAHEAD_DIST         = 6.0
 # «перелетел» только когда его проекция за obj > этого. Без запаса дрон опускался
 # над хвостом препятствия (длинная машина/пикап) и петлял.
 _GEOM_TAIL_CLEARANCE    = 1.0
+# Полуширина коридора (м) вдоль линии drone→current_target. Препятствие считается
+# «на пути миссии» только если его поперечное смещение ≤ этого. Отсекает стены
+# вдоль курса и боковые объекты — geom climb триггерится только когда реально надо
+# перелететь. При жалобах: слишком строго → 2.0, слишком мягко → 1.0.
+_GEOM_PATH_CORRIDOR     = 1.5
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -207,6 +212,10 @@ class LocalPlanner(Node):
         # держит курс на look-ahead точку A*-пути (срезаем поверх обходных
         # waypoints), semantic оставляет VFH-выбор как раньше (88/90 миссий).
         self._climb_source:      str | None        = None
+        # Yaw_smoothed в момент активации geometric climb. Замораживается —
+        # release-check считает along-проекцию (drone - obj_at_trigger)·yaw_at_trigger.
+        # Без заморозки yaw меняется тик-к-тику от VFH, проекция врёт.
+        self._climb_yaw_at_trigger: float | None = None
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
         self._waypoints:         list              = []
@@ -370,15 +379,16 @@ class LocalPlanner(Node):
             # выдать ложный "3D AVOID: clear" в начале новой.
             if new_state != 'MISSION':
                 self._yaw_history.clear()
-                self._target_acked       = False
-                self._in_climb           = False
-                self._climb_z            = None
-                self._climb_class        = None
-                self._climb_obj_x        = None
-                self._climb_obj_y        = None
-                self._climb_source       = None
-                self._no_candidate_ticks = 0
-                self._last_slow_class    = None
+                self._target_acked          = False
+                self._in_climb              = False
+                self._climb_z               = None
+                self._climb_class           = None
+                self._climb_obj_x           = None
+                self._climb_obj_y           = None
+                self._climb_source          = None
+                self._climb_yaw_at_trigger  = None
+                self._no_candidate_ticks    = 0
+                self._last_slow_class       = None
         self._mission_state = new_state
 
     # ── 3D обход (вертикальный пролёт над низкими объектами) ──────────────────
@@ -436,13 +446,14 @@ class LocalPlanner(Node):
         return best
 
     def _reset_climb(self) -> None:
-        self._in_climb           = False
-        self._climb_z            = None
-        self._climb_class        = None
-        self._climb_obj_x        = None
-        self._climb_obj_y        = None
-        self._no_candidate_ticks = 0
-        self._climb_source       = None
+        self._in_climb              = False
+        self._climb_z               = None
+        self._climb_class           = None
+        self._climb_obj_x           = None
+        self._climb_obj_y           = None
+        self._no_candidate_ticks    = 0
+        self._climb_source          = None
+        self._climb_yaw_at_trigger  = None
 
     def _estimate_sector_obstacle(
         self,
@@ -529,6 +540,46 @@ class LocalPlanner(Node):
             prev_x, prev_y = wx, wy
         last = wps[-1]
         return last[0], last[1]
+
+    def _obstacle_on_path(self, px: float, py: float,
+                          obs_x: float, obs_y: float) -> bool:
+        """True если препятствие пересекает линию drone→current_target в коридоре
+        ±_GEOM_PATH_CORRIDOR (м). Гейт для geom climb — отсекает стены вдоль
+        курса и боковые объекты, не мешающие миссии. Используем current_target
+        (а не lookahead): он указывает на следующую точку A*, в т.ч. на обходную,
+        и сама обходная точка обычно ближе к препятствию, чем дальняя цель."""
+        if self._current_target is None:
+            return False
+        tp = self._current_target.pose.position
+        dx_path  = tp.x - px
+        dy_path  = tp.y - py
+        path_len2 = dx_path * dx_path + dy_path * dy_path
+        if path_len2 < 0.25:        # < 0.5м до цели — climb тут бессмысленен
+            return False
+        dx_obs = obs_x - px
+        dy_obs = obs_y - py
+        t = (dx_obs * dx_path + dy_obs * dy_path) / path_len2
+        # t<0 — за дроном, t>1.2 — далеко за waypoint (запас на shortfall A*)
+        if t < 0.0 or t > 1.2:
+            return False
+        proj_x = px + t * dx_path
+        proj_y = py + t * dy_path
+        lateral = math.hypot(obs_x - proj_x, obs_y - proj_y)
+        return lateral <= _GEOM_PATH_CORRIDOR
+
+    def _climb_should_release(self, px: float, py: float) -> bool:
+        """True если geometric climb пройден: дрон проекционно за obj_at_trigger
+        на _GEOM_TAIL_CLEARANCE вдоль зафиксированного yaw_at_trigger. Объект
+        и yaw замораживаются в момент активации — нельзя считать «пересекли»
+        по текущему сенсорному положению (depth jitter + drone movement)."""
+        if (self._climb_obj_x is None or self._climb_obj_y is None
+                or self._climb_yaw_at_trigger is None):
+            return True
+        dx = px - self._climb_obj_x
+        dy = py - self._climb_obj_y
+        yaw_t = self._climb_yaw_at_trigger
+        along = dx * math.cos(yaw_t) + dy * math.sin(yaw_t)
+        return along > _GEOM_TAIL_CLEARANCE
 
     def _person_ahead(self, px: float, py: float, goal_angle: float) -> bool:
         """True если в семантике есть person в его trigger_distance и в конусе
@@ -896,24 +947,32 @@ class LocalPlanner(Node):
         # VFH выбрал направление yaw_smoothed; в полосе ±15° сканируем полный
         # depth-кадр (включая нижнюю половину, которую VFH ROI не видит) и
         # оцениваем obstacle_distance / obstacle_height_world. Триггерим climb
-        # если объект низкий И близкий И мы реально под ним. person_veto
-        # отключает геометрию полностью — обход остаётся горизонтальным.
+        # ТОЛЬКО если объект лежит на маршруте миссии (_obstacle_on_path) —
+        # фильтр отсекает стены вдоль курса и боковые объекты, не мешающие
+        # цели. person_veto отключает геометрию полностью.
         geom_climb_z:    float | None = None
         geom_obs_dist:   float | None = None
         geom_obs_height: float | None = None
+        geom_obs_x:      float | None = None
+        geom_obs_y:      float | None = None
+        on_path:         bool         = False
         if not person_veto and depth_angles_arr is not None:
             est = self._estimate_sector_obstacle(yaw_smoothed, pz, depth_angles_arr)
             if est is not None:
                 geom_obs_dist, geom_obs_height = est
+                geom_obs_x = px + geom_obs_dist * math.cos(yaw_smoothed)
+                geom_obs_y = py + geom_obs_dist * math.sin(yaw_smoothed)
+                on_path = self._obstacle_on_path(px, py, geom_obs_x, geom_obs_y)
                 max_h   = float(self.get_parameter('geom_max_climb_height').value)
                 trig_d  = float(self.get_parameter('geom_climb_trigger_d').value)
                 margin  = float(self.get_parameter('geom_safety_margin').value)
                 far_d   = _GEOM_CLEAR_FACTOR * safe
-                # required_z — высота, при которой дрон чисто проходит над верхом.
-                # Триггерим только если obs близко (< trig_d), не «бесконечно далеко»
-                # (≤ 3*safe), не выше max_h, и наша pz уже не покрывает required_z.
+                # required_z — высота для чистого прохода над верхом.
+                # Триггерим только если obs на пути, близко (< trig_d), не далеко
+                # (≤ 3*safe), не выше max_h, и pz ещё не покрывает required_z.
                 required_z = geom_obs_height + margin
-                if (geom_obs_dist < trig_d
+                if (on_path
+                        and geom_obs_dist < trig_d
                         and geom_obs_dist <= far_d
                         and geom_obs_height < max_h
                         and required_z > pz):
@@ -923,38 +982,25 @@ class LocalPlanner(Node):
             self.get_logger().info(
                 f'GEOM HEIGHT: sector={math.degrees(yaw_smoothed):.0f}°, '
                 f'obstacle_height={geom_obs_height:.2f}m, dist={geom_obs_dist:.2f}m, '
-                f'person_veto={person_veto}, climb_z={geom_climb_z}'
+                f'on_path={on_path}, person_veto={person_veto}, climb_z={geom_climb_z}'
             )
 
-        # Геометрическое пересечение: если уже в climb, помним позицию объекта
-        # И дрон достиг climb-высоты — считаем дрон «за» объектом по проекции
-        # (drone-obj)·(target-obj). Высотный гейт убирает «дёрганье» от
-        # YOLO-jitter: при шуме позиции car (26.6→26.8→28.4) dot моментально
-        # становился >0 на каждой новой детекции, climb прерывался до того,
-        # как дрон физически поднялся. Допуск 0.4м — в пределах z-noise.
+        # Crossed-check ТОЛЬКО для semantic climb (простая dot-проекция на goal,
+        # работает на YOLO-bbox центре). Geometric использует _climb_should_release
+        # с зафиксированным yaw_at_trigger — см. блок ниже.
         crossed = False
         height_reached = (self._climb_z is not None
                           and pz >= self._climb_z - _VERT_HEIGHT_TOLERANCE)
-        if (self._in_climb and height_reached
+        if (self._in_climb and self._climb_source == 'semantic'
+                and height_reached
                 and self._climb_obj_x is not None
                 and self._climb_obj_y is not None):
             ox = self._climb_obj_x
             oy = self._climb_obj_y
-            if self._climb_source == 'geometric':
-                # Запас 1м: дрон должен быть проекционно ЗА obj на _GEOM_TAIL_CLEARANCE
-                # вдоль goal-направления, чтобы не опуститься над хвостом препятствия
-                # и не петлять. Для semantic — простая dot>0 (работает на YOLO-bbox center).
-                goal_dx = tx - ox
-                goal_dy = ty - oy
-                goal_len = math.hypot(goal_dx, goal_dy)
-                if goal_len > 1e-3:
-                    along = ((px - ox) * goal_dx + (py - oy) * goal_dy) / goal_len
-                    crossed = along > _GEOM_TAIL_CLEARANCE
-            else:
-                crossed = ((px - ox) * (tx - ox) + (py - oy) * (ty - oy)) > 0.0
+            crossed = ((px - ox) * (tx - ox) + (py - oy) * (ty - oy)) > 0.0
 
         if candidate is not None:
-            # Новая семантическая детекция — заходим в climb или обновляем lock.
+            # Семантический trigger/refresh — без изменений (88/90 миссий).
             if not self._in_climb:
                 self.get_logger().info(
                     f'3D AVOID (sem): {candidate["class_id"]} впереди '
@@ -968,40 +1014,67 @@ class LocalPlanner(Node):
             self._climb_obj_x        = candidate['x']
             self._climb_obj_y        = candidate['y']
             self._no_candidate_ticks = 0
+
+        elif self._in_climb and self._climb_source == 'geometric':
+            # Активный geometric climb — позиция препятствия и yaw ЗАМОРОЖЕНЫ.
+            # Новые геом-триггеры только подтверждают, что climb ещё актуален
+            # (no_candidate_ticks=0); НЕ обновляют obj_xy/yaw — иначе at момент
+            # «дрон над капотом» точка препятствия скользит вперёд, release не
+            # срабатывает, climb уходит в петлю спуск↔подъём.
+            if geom_climb_z is not None:
+                self._no_candidate_ticks = 0
+            else:
+                self._no_candidate_ticks += 1
+
+            if self._climb_should_release(px, py):
+                self.get_logger().info(
+                    f'3D AVOID (geom): обогнал препятствие на '
+                    f'{_GEOM_TAIL_CLEARANCE:.1f}м → возврат к высоте {tz:.1f}м'
+                )
+                self._reset_climb()
+            elif self._no_candidate_ticks >= _VERT_HOLD_TICKS:
+                self.get_logger().info(
+                    f'3D AVOID (geom): fallback-timeout {_VERT_HOLD_TICKS}т без '
+                    f'подтверждения и без release, отпускаю climb'
+                )
+                self._reset_climb()
+
         elif geom_climb_z is not None:
-            # Геометрический триггер: «объект» = точка впереди дрона на
-            # geom_obs_dist вдоль yaw_smoothed. Используется для crossed-check.
-            obj_x = px + geom_obs_dist * math.cos(yaw_smoothed)
-            obj_y = py + geom_obs_dist * math.sin(yaw_smoothed)
+            # Свежая активация geometric climb (не в climb или в semantic climb).
             if not self._in_climb:
                 self.get_logger().info(
-                    f'3D AVOID (geom): h={geom_obs_height:.2f}м dist={geom_obs_dist:.2f}м → '
+                    f'3D AVOID (geom): h={geom_obs_height:.2f}м dist={geom_obs_dist:.2f}м '
+                    f'obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) → '
                     f'подъём с {pz:.1f}м до {geom_climb_z:.2f}м'
                 )
-                self._in_climb     = True
-                self._climb_source = 'geometric'
-                self._climb_class  = 'geom'
-            # Берём max(текущий, новый) — если уже в semantic-climb и
-            # геометрия видит объект выше, подстрахуемся.
-            if self._climb_z is None or geom_climb_z > self._climb_z:
-                self._climb_z = geom_climb_z
-            self._climb_obj_x        = obj_x
-            self._climb_obj_y        = obj_y
+                self._in_climb              = True
+                self._climb_source          = 'geometric'
+                self._climb_class           = 'geom'
+                self._climb_yaw_at_trigger  = yaw_smoothed
+                self._climb_obj_x           = geom_obs_x
+                self._climb_obj_y           = geom_obs_y
+                self._climb_z               = geom_climb_z
+            else:
+                # Уже в semantic climb, геометрия видит препятствие выше —
+                # подстрахуемся, поднимем climb_z. obj_xy/source не трогаем.
+                if geom_climb_z > (self._climb_z or 0.0):
+                    self._climb_z = geom_climb_z
             self._no_candidate_ticks = 0
+
         elif self._in_climb:
-            # Нет нового кандидата (ни сем., ни геом.). Решение по геометрии XY.
+            # Semantic climb, нет свежего candidate — существующий crossed/timeout.
             if crossed:
                 self.get_logger().info(
-                    f'3D AVOID: {self._climb_class} пересечён по XY '
-                    f'(src={self._climb_source}) → возврат к высоте {tz:.1f}м'
+                    f'3D AVOID (sem): {self._climb_class} пересечён по XY → '
+                    f'возврат к высоте {tz:.1f}м'
                 )
                 self._reset_climb()
             else:
                 self._no_candidate_ticks += 1
                 if self._no_candidate_ticks >= _VERT_HOLD_TICKS:
                     self.get_logger().info(
-                        f'3D AVOID: fallback-timeout {_VERT_HOLD_TICKS}т без '
-                        f'пересечения, отпускаю climb'
+                        f'3D AVOID (sem): fallback-timeout {_VERT_HOLD_TICKS}т '
+                        f'без пересечения, отпускаю climb'
                     )
                     self._reset_climb()
 
