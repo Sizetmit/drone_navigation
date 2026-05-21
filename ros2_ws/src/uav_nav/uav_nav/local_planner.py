@@ -128,8 +128,15 @@ _GEOM_BORDERLINE_FACTOR = 0.6
 # радиусе есть объект класса с allow_vertical_avoidance=false (person, default) —
 # climb запрещён. Прикрывает случай когда person не попал в конус person_veto
 # (боковой) или depth видит препятствие, которое YOLO классифицирует как «нельзя
-# сверху». 2.0м = типичный inflation_radius для person.
-_GEOM_CLASS_VETO_RADIUS = 2.0
+# сверху». 3.0м = inflation_radius для person в semantic_rules.yaml — точное
+# совпадение. Раньше было 2.0 → climb триггерился на 0.3м от person (зафиксировано
+# в логе v20: obj=(17.9, 0.2) при person в (17.6, 0.0)).
+_GEOM_CLASS_VETO_RADIUS = 3.0
+# TTL (с) для person detections — YOLO выдаёт person с пропусками отдельных
+# фреймов, без persistence person класса в _semantic_obs появлялись «дыры» 100-500мс
+# в которые class_veto/_person_ahead не срабатывали → triggered climb рядом с person.
+# Кэшируем person 2с после последнего detection.
+_PERSON_DETECTION_TTL   = 2.0
 # Макс. скорость снижения (м/с) — clamp v_up снизу. Плавный спуск после release,
 # дрон не «ныряет» резко при возврате к flight_altitude или при опускании climb_z.
 # Подъём не ограничиваем — безопаснее всегда уходить вверх максимально быстро.
@@ -228,6 +235,12 @@ class LocalPlanner(Node):
         # Семантические препятствия от /semantic_obstacles. Каждый элемент:
         #   {'x','y','z','class_id','inflation','speed_factor','trigger_distance'}
         self._semantic_obs:      list[dict]        = []
+        # Person tracks с TTL=_PERSON_DETECTION_TTL: list of (timestamp, obs_dict).
+        # Используется в _semantic_cb для persistence person класса (YOLO пропускает
+        # отдельные фреймы → без TTL появлялись «дыры», в которые triggered climb
+        # на 0.3м от person). Persisted persons обратно вкладываются в _semantic_obs
+        # если в текущем фрейме их нет.
+        self._person_tracks:     list              = []
         # Класс ближайшего "медленного" препятствия в прошлый тик — для логирования
         # только при изменениях ("был person → нет person").
         self._last_slow_class:   str | None        = None
@@ -371,6 +384,28 @@ class LocalPlanner(Node):
                 'max_height':       float(rule.get('max_object_height',
                                                    default_rule.get('max_object_height', 5.0))),
             })
+
+        # Person persistence: YOLO пропускает отдельные фреймы → person класса
+        # появлялись «дыры» в _semantic_obs (100-500мс), в которые triggered
+        # geom climb на 0.3м от person. Кэшируем person 2с (TTL), обратно
+        # вкладываем в _semantic_obs если в текущем фрейме person отсутствует.
+        now = time.monotonic()
+        for o in new_obs:
+            if o.get('class_id') == 'person':
+                self._person_tracks.append((now, o))
+        self._person_tracks = [
+            (t, o) for (t, o) in self._person_tracks
+            if now - t < _PERSON_DETECTION_TTL
+        ]
+        # Вкладываем кэшированный person если не в new_obs (по позиции близко).
+        for (t, p) in self._person_tracks:
+            if not any(
+                o.get('class_id') == 'person'
+                and math.hypot(o['x'] - p['x'], o['y'] - p['y']) < 1.0
+                for o in new_obs
+            ):
+                new_obs.append(p)
+
         self._semantic_obs = new_obs
         self._publish_markers(msg.header.frame_id or 'map', msg.header.stamp)
 
@@ -1154,24 +1189,29 @@ class LocalPlanner(Node):
                 geom_obs_x = px + geom_obs_dist * math.cos(lookup_yaw)
                 geom_obs_y = py + geom_obs_dist * math.sin(lookup_yaw)
                 on_path = self._obstacle_on_path(px, py, geom_obs_x, geom_obs_y)
-                # Class-veto: рядом с геом-точкой есть semantic obs, чьё правило
-                # запрещает вертикальный обход (person, default/unknown). Тогда
-                # climb не запускается независимо от высоты — обход только 2D
-                # через VFH/inflation. person_veto уже отсекает person в конусе,
-                # но это покрывает person вне конуса и любые другие классы.
-                class_veto = False
-                veto_class = ''
-                for o in self._semantic_obs:
-                    if o.get('allow_vertical', False):
-                        continue
-                    if math.hypot(o['x'] - geom_obs_x,
-                                  o['y'] - geom_obs_y) <= _GEOM_CLASS_VETO_RADIUS:
-                        class_veto = True
-                        veto_class = o.get('class_id', '?')
-                        break
+                # Class-veto: проверяем 2 условия (любое срабатывает — skip climb):
+                #   1. Forbidden class впереди в конусе ±30° от goal_angle в пределах
+                #      inflation_radius (для person 3м). Использует то же правило
+                #      что per-tick emergency abort — drone не должен лететь над
+                #      person даже на climb-высоте (пользователь: «зона отчуждения»).
+                #   2. Forbidden class рядом с геом-точкой (XY) в радиусе
+                #      _GEOM_CLASS_VETO_RADIUS=3.0м. Прикрывает боковых person
+                #      вне конуса (drone сместился вбок при обходе).
+                forbidden_ahead_cls = self._forbidden_class_ahead(px, py, goal_angle)
+                class_veto = forbidden_ahead_cls is not None
+                veto_class = forbidden_ahead_cls or ''
+                if not class_veto:
+                    for o in self._semantic_obs:
+                        if o.get('allow_vertical', False):
+                            continue
+                        if math.hypot(o['x'] - geom_obs_x,
+                                      o['y'] - geom_obs_y) <= _GEOM_CLASS_VETO_RADIUS:
+                            class_veto = True
+                            veto_class = o.get('class_id', '?')
+                            break
                 if class_veto and self._diag_counter % 40 == 0:
                     self.get_logger().info(
-                        f'GEOM class-veto: {veto_class} рядом с геом-точкой '
+                        f'GEOM class-veto: {veto_class} впереди/рядом с геом-точкой '
                         f'({geom_obs_x:.1f},{geom_obs_y:.1f}) '
                         f'— skip climb, горизонтальный VFH'
                     )
