@@ -83,6 +83,11 @@ _CLOUD_QOS = QoSProfile(
 # обновляется. Если уменьшить — A* может «забыть» что машина перелётная и
 # начать обходить её на обратном пути.
 _SEMANTIC_VERTICAL_TTL = 30.0
+# Минимальный confidence YOLO для допуска в Fix H. Низкий score → возможен
+# false positive (стена принятая за car) → A* проводит прямую через стену.
+# 0.6 балансирует recall и safety: машины распознаются стабильно >0.7, стены
+# обычно не получают такой confidence для «car» класса.
+_SEMANTIC_MIN_SCORE     = 0.6
 
 
 def _inflate_grid(obstacles: np.ndarray, radius_cells: int) -> np.ndarray:
@@ -713,6 +718,12 @@ def main(args=None):
             if not isinstance(rule, dict):
                 continue
             if not rule.get('allow_vertical_avoidance', False):
+                continue
+            # Score filter: низкий confidence → возможен false positive
+            # (например стена классифицирована как car). Карман в grid тогда
+            # обнулил бы стену → A* провёл бы путь сквозь неё → drone врежется.
+            score = float(det.results[0].hypothesis.score) if det.results else 0.0
+            if score < _SEMANTIC_MIN_SCORE:
                 continue
             x = float(det.bbox.center.position.x)
             y = float(det.bbox.center.position.y)

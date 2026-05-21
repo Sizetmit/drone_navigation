@@ -141,6 +141,11 @@ _GEOM_MIN_CLIMB_DELTA   = 0.3
 # capot/крыша. Дополнительно ждём чтобы depth N тиков подряд не давал
 # препятствия на climb-высоте (no_candidate_ticks >= этого).
 _GEOM_RELEASE_CLEAR_TICKS = 5
+# Margin (м) для LOS-проверки в climb. _VERT_SAFETY_MARGIN=1.0 даёт зазор для
+# climb_z (drone летит на h+1.0), но для LOS-выбора direction он слишком строг:
+# drone уже наверху, ему достаточно 0.3м зазора над препятствием. Иначе LOS
+# принимает каждую стену рядом за блок и крутит drone по боковым waypoint.
+_LOS_MARGIN_IN_CLIMB    = 0.3
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -1197,15 +1202,31 @@ class LocalPlanner(Node):
             self._no_candidate_ticks = 0
 
         elif self._in_climb and self._climb_source == 'geometric':
-            # PER-TICK SAFETY: класс с allow_vertical=false появился в кадре
+            # PER-TICK SAFETY (a): класс с allow_vertical=false появился в кадре
             # впереди (person сбоку, default-класс, неклассифицированный объект)
             # → немедленный abort climb. Без этой проверки fallback-таймаут
             # держит дрон на высоте 5с, и он пролетает над человеком.
             forbidden = self._forbidden_class_ahead(px, py, goal_angle)
+            # PER-TICK SAFETY (b): depth видит препятствие выше borderline на
+            # пути полёта (стена/высокий объект). При triggering это отсекалось
+            # borderline-gate, но в активном climb depth с приближением к стене
+            # начинает давать ИСТИННУЮ высоту (h>>borderline). Если в этом тике
+            # h>=0.8*max_climb_height — abort climb срочно, не пытаемся
+            # перелететь стену. Без проверки drone врезался бы в неё.
+            max_climb_h = float(self.get_parameter('geom_max_climb_height').value)
+            wall_borderline = _GEOM_BORDERLINE_FACTOR * max_climb_h
+            wall_ahead = (geom_obs_height is not None
+                          and geom_obs_height >= wall_borderline)
             if forbidden is not None:
                 self.get_logger().warn(
                     f'EMERGENCY climb abort: {forbidden} впереди — '
                     f'прекращаю climb, спуск к {tz:.1f}м'
+                )
+                self._reset_climb()
+            elif wall_ahead:
+                self.get_logger().warn(
+                    f'EMERGENCY climb abort: впереди h={geom_obs_height:.2f}м '
+                    f'≥ {wall_borderline:.2f}м (стена/высокое) — спуск к {tz:.1f}м'
                 )
                 self._reset_climb()
             # Активный geometric climb — позиция препятствия и yaw ЗАМОРОЖЕНЫ.
@@ -1238,7 +1259,7 @@ class LocalPlanner(Node):
                     # положение дрона / высоту. Fallback на lookahead → текущий.
                     target_pz = max(self._climb_z or pz, pz)
                     los = self._los_climb_target(px, py, target_pz,
-                                                 depth_angles_arr, _VERT_SAFETY_MARGIN)
+                                                 depth_angles_arr, _LOS_MARGIN_IN_CLIMB)
                     if los is not None:
                         self._climb_pub_yaw, _ = los
                     else:
@@ -1289,7 +1310,7 @@ class LocalPlanner(Node):
                 # fallback на lookahead 12м, затем goal_angle.
                 target_pz = max(geom_climb_z, pz)
                 los = self._los_climb_target(px, py, target_pz,
-                                             depth_angles_arr, _VERT_SAFETY_MARGIN)
+                                             depth_angles_arr, _LOS_MARGIN_IN_CLIMB)
                 if los is not None:
                     self._climb_pub_yaw, los_dist = los
                     self.get_logger().info(
