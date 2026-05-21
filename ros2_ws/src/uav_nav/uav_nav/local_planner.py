@@ -123,11 +123,10 @@ _GEOM_BORDERLINE_FACTOR = 0.8
 # (боковой) или depth видит препятствие, которое YOLO классифицирует как «нельзя
 # сверху». 2.0м = типичный inflation_radius для person.
 _GEOM_CLASS_VETO_RADIUS = 2.0
-# Тики удержания climb_z после release без нового кандидата. Даёт время увидеть
-# следующее препятствие (например цепочка машин на 4-6м друг от друга) пока дрон
-# ещё на высоте — иначе мгновенный спуск создаёт пилу. 15 тиков × 0.1с = 1.5с,
-# дрон проходит ~4-5м на cruise=3 м/с. Если слишком долго не отпускает — 8 или 5.
-_POST_CLIMB_HOLD_TICKS  = 15
+# Макс. скорость снижения (м/с) — clamp v_up снизу. Плавный спуск после release,
+# дрон не «ныряет» резко при возврате к flight_altitude или при опускании climb_z.
+# Подъём не ограничиваем — безопаснее всегда уходить вверх максимально быстро.
+_MAX_DESCEND_RATE       = 0.5
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -231,12 +230,6 @@ class LocalPlanner(Node):
         # release-check считает along-проекцию (drone - obj_at_trigger)·yaw_at_trigger.
         # Без заморозки yaw меняется тик-к-тику от VFH, проекция врёт.
         self._climb_yaw_at_trigger: float | None = None
-        # Счётчик post-climb hold: после _climb_should_release без нового
-        # кандидата держим climb_z ещё N тиков, чтобы дрон успел увидеть
-        # следующее препятствие на высоте (цепочка машин). Инициализируется
-        # _POST_CLIMB_HOLD_TICKS при старте/handoff geom climb, обнуляется
-        # _reset_climb.
-        self._post_climb_hold_counter: int = 0
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
         self._waypoints:         list              = []
@@ -467,15 +460,14 @@ class LocalPlanner(Node):
         return best
 
     def _reset_climb(self) -> None:
-        self._in_climb                 = False
-        self._climb_z                  = None
-        self._climb_class              = None
-        self._climb_obj_x              = None
-        self._climb_obj_y              = None
-        self._no_candidate_ticks       = 0
-        self._climb_source             = None
-        self._climb_yaw_at_trigger     = None
-        self._post_climb_hold_counter  = 0
+        self._in_climb              = False
+        self._climb_z               = None
+        self._climb_class           = None
+        self._climb_obj_x           = None
+        self._climb_obj_y           = None
+        self._no_candidate_ticks    = 0
+        self._climb_source          = None
+        self._climb_yaw_at_trigger  = None
 
     def _estimate_sector_obstacle(
         self,
@@ -621,6 +613,28 @@ class LocalPlanner(Node):
             if abs(diff) <= _VERT_CONE_HALF:
                 return True
         return False
+
+    def _forbidden_class_ahead(self, px: float, py: float,
+                                goal_angle: float) -> 'str | None':
+        """Возвращает class_id первого semantic obs с allow_vertical_avoidance=
+        false в trigger_distance и конусе ±_VERT_CONE_HALF от goal_angle.
+        Используется per-tick во время активного geometric climb: если объект
+        запрещённого класса появился впереди (person сбоку, default-класс) —
+        немедленный abort climb с принудительным спуском к flight_altitude.
+        Возвращает None если таких нет."""
+        for o in self._semantic_obs:
+            if o.get('allow_vertical', False):
+                continue
+            dx = o['x'] - px
+            dy = o['y'] - py
+            dist = math.hypot(dx, dy)
+            if dist < 1e-3 or dist > o['trigger_distance']:
+                continue
+            ang = math.atan2(dy, dx)
+            diff = (ang - goal_angle + math.pi) % (2.0 * math.pi) - math.pi
+            if abs(diff) <= _VERT_CONE_HALF:
+                return o.get('class_id', '?')
+        return None
 
     # ── Семантические правила и визуализация ──────────────────────────────────
 
@@ -1072,51 +1086,50 @@ class LocalPlanner(Node):
             self._no_candidate_ticks = 0
 
         elif self._in_climb and self._climb_source == 'geometric':
+            # PER-TICK SAFETY: класс с allow_vertical=false появился в кадре
+            # впереди (person сбоку, default-класс, неклассифицированный объект)
+            # → немедленный abort climb. Без этой проверки fallback-таймаут
+            # держит дрон на высоте 5с, и он пролетает над человеком.
+            forbidden = self._forbidden_class_ahead(px, py, goal_angle)
+            if forbidden is not None:
+                self.get_logger().warn(
+                    f'EMERGENCY climb abort: {forbidden} впереди — '
+                    f'прекращаю climb, спуск к {tz:.1f}м'
+                )
+                self._reset_climb()
             # Активный geometric climb — позиция препятствия и yaw ЗАМОРОЖЕНЫ.
             # Новые геом-триггеры только подтверждают, что climb ещё актуален
             # (no_candidate_ticks=0); НЕ обновляют obj_xy/yaw — иначе at момент
             # «дрон над капотом» точка препятствия скользит вперёд, release не
             # срабатывает, climb уходит в петлю спуск↔подъём.
-            if geom_climb_z is not None:
+            elif geom_climb_z is not None:
                 self._no_candidate_ticks = 0
             else:
                 self._no_candidate_ticks += 1
 
-            if self._climb_should_release(px, py):
+            if self._in_climb and self._climb_should_release(px, py):
                 # Перед спуском проверяем, нет ли следующего низкого препятствия
                 # на пути. Если есть — handoff: переключаем активный obj_xy/yaw
                 # на новое, climb не прерываем. Иначе плотная цепочка машин даёт
-                # пилу подъём↔спуск↔подъём.
+                # пилу подъём↔спуск↔подъём. Плавность снижения после release
+                # обеспечивается отдельно через _MAX_DESCEND_RATE clamp v_up.
                 if geom_climb_z is not None:
                     self.get_logger().info(
                         f'3D AVOID (geom): handoff на новое препятствие '
                         f'h={geom_obs_height:.2f}м dist={geom_obs_dist:.2f}м '
                         f'obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) — climb продолжается'
                     )
-                    self._climb_obj_x             = geom_obs_x
-                    self._climb_obj_y             = geom_obs_y
-                    self._climb_yaw_at_trigger    = yaw_smoothed
+                    self._climb_obj_x          = geom_obs_x
+                    self._climb_obj_y          = geom_obs_y
+                    self._climb_yaw_at_trigger = yaw_smoothed
                     if geom_climb_z > (self._climb_z or 0.0):
                         self._climb_z = geom_climb_z
-                    self._post_climb_hold_counter = _POST_CLIMB_HOLD_TICKS
                 else:
-                    # Нет свежего кандидата — НЕ сбрасываем сразу. Держим
-                    # climb_z ещё _POST_CLIMB_HOLD_TICKS тиков, чтобы дрон
-                    # успел увидеть следующее препятствие на высоте.
-                    if self._post_climb_hold_counter > 0:
-                        self._post_climb_hold_counter -= 1
-                        if self._diag_counter % 20 == 0:
-                            self.get_logger().info(
-                                f'3D AVOID (geom): post-climb hold '
-                                f'{self._post_climb_hold_counter}/'
-                                f'{_POST_CLIMB_HOLD_TICKS}т'
-                            )
-                    else:
-                        self.get_logger().info(
-                            f'3D AVOID (geom): clear после post-climb hold → '
-                            f'возврат к высоте {tz:.1f}м'
-                        )
-                        self._reset_climb()
+                    self.get_logger().info(
+                        f'3D AVOID (geom): обогнал препятствие на '
+                        f'{_GEOM_TAIL_CLEARANCE:.1f}м → возврат к высоте {tz:.1f}м'
+                    )
+                    self._reset_climb()
             elif self._no_candidate_ticks >= _VERT_HOLD_TICKS:
                 self.get_logger().info(
                     f'3D AVOID (geom): fallback-timeout {_VERT_HOLD_TICKS}т без '
@@ -1132,14 +1145,13 @@ class LocalPlanner(Node):
                     f'obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) → '
                     f'подъём с {pz:.1f}м до {geom_climb_z:.2f}м'
                 )
-                self._in_climb                = True
-                self._climb_source            = 'geometric'
-                self._climb_class             = 'geom'
-                self._climb_yaw_at_trigger    = yaw_smoothed
-                self._climb_obj_x             = geom_obs_x
-                self._climb_obj_y             = geom_obs_y
-                self._climb_z                 = geom_climb_z
-                self._post_climb_hold_counter = _POST_CLIMB_HOLD_TICKS
+                self._in_climb              = True
+                self._climb_source          = 'geometric'
+                self._climb_class           = 'geom'
+                self._climb_yaw_at_trigger  = yaw_smoothed
+                self._climb_obj_x           = geom_obs_x
+                self._climb_obj_y           = geom_obs_y
+                self._climb_z               = geom_climb_z
             else:
                 # Уже в semantic climb, геометрия видит препятствие выше —
                 # подстрахуемся, поднимем climb_z. obj_xy/source не трогаем.
@@ -1171,7 +1183,9 @@ class LocalPlanner(Node):
             dz = target_alt - pz                   # ≥ 0, никогда не убывает
         else:
             dz = tz - pz
-        v_up    = max(-1.0, min(1.0, dz * 1.0))
+        # Снижение ограничено _MAX_DESCEND_RATE — плавный возврат после release
+        # вместо рывка вниз. Подъём не ограничиваем (вверх безопаснее быстрее).
+        v_up    = max(-_MAX_DESCEND_RATE, min(1.0, dz * 1.0))
 
         # ── DIAG (временно, для тюнинга VFH) ─────────────────────────────────
         # Логируем 2 Hz (каждый 5-й тик 10-Hz цикла). Удалить когда параметры
