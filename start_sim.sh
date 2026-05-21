@@ -46,11 +46,16 @@ WORLD_FILE="$PX4_DIR/Tools/simulation/gazebo-classic/sitl_gazebo-classic/worlds/
 BUILD_DIR="$PX4_DIR/build/px4_sitl_default"
 
 # ── Задержки (секунды от старта скрипта) ─────────────────────────────────────
-DELAY_DDS=8     # ждём Gazebo + PX4
-DELAY_NAV=14    # ждём DDS + базовую инициализацию EKF
-DELAY_RVIZ=15   # стартует вместе с nav
-DELAY_FLY=22    # ждём DDS + EKF + SLAM (нужно для армирования)
-DELAY_YOLO=16   # чуть позже nav, не критично
+# Это МИНИМАЛЬНЫЕ задержки до начала проверки готовности. После sleep ноды
+# ждут реальный сигнал готовности (vehicle_status_v4 топик) через until-loop,
+# а не запускаются по фиксированному таймеру. Раньше при медленном Gazebo
+# (Gazebo > 15с) nav/rviz/fly стартовали до публикации топиков PX4 и
+# не подхватывали данные. Теперь стек переживает медленный старт.
+DELAY_DDS=8     # ждём Gazebo + PX4 (DDS-агент tolerant, может стартовать раньше)
+DELAY_NAV=10    # потом ждём vehicle_status_v4
+DELAY_RVIZ=10   # потом ждём vehicle_status_v4
+DELAY_FLY=15    # потом ждём vehicle_status_v4
+DELAY_YOLO=12   # потом ждём vehicle_status_v4
 
 # ── Аргументы ─────────────────────────────────────────────────────────────────
 SLAM_ONLY=0
@@ -141,6 +146,9 @@ fi
 send "nav" "\
 sleep $DELAY_NAV && \
 source '$ROS_SETUP' && source '$WS_SETUP' && \
+echo '[nav] Жду готовности PX4 (vehicle_status_v4)...' && \
+until ros2 topic list 2>/dev/null | grep -q '/fmu/out/vehicle_status_v4'; do sleep 1; done && \
+echo '[nav] PX4 готов, запуск $LAUNCH_CMD' && \
 $LAUNCH_CMD"
 
 # ── [3] RViz2 ─────────────────────────────────────────────────────────────────
@@ -149,6 +157,9 @@ if [ $NO_RVIZ -eq 0 ]; then
     send "rviz" "\
 sleep $DELAY_RVIZ && \
 source '$ROS_SETUP' && source '$WS_SETUP' && \
+echo '[rviz] Жду готовности PX4 (vehicle_status_v4)...' && \
+until ros2 topic list 2>/dev/null | grep -q '/fmu/out/vehicle_status_v4'; do sleep 1; done && \
+echo '[rviz] PX4 готов, запуск RViz' && \
 rviz2 -d '$RVIZ_CONFIG'"
 fi
 
@@ -197,7 +208,9 @@ if [ $USE_YOLO -eq 1 ]; then
     send "yolo" "\
 sleep $DELAY_YOLO && \
 source '$ROS_SETUP' && source '$WS_SETUP' && \
-echo '  [yolo] Запуск YOLO детектора...' && \
+echo '[yolo] Жду готовности PX4 (vehicle_status_v4)...' && \
+until ros2 topic list 2>/dev/null | grep -q '/fmu/out/vehicle_status_v4'; do sleep 1; done && \
+echo '[yolo] PX4 готов, запуск YOLO детектора' && \
 ros2 run uav_nav yolo_detector"
 fi
 
