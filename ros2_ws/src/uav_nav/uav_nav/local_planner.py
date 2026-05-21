@@ -232,12 +232,12 @@ class LocalPlanner(Node):
         # release-check считает along-проекцию (drone - obj_at_trigger)·yaw_at_trigger.
         # Без заморозки yaw меняется тик-к-тику от VFH, проекция врёт.
         self._climb_yaw_at_trigger: float | None = None
-        # Lookahead-точка (ENU) в момент активации/handoff geom climb. На время
-        # climb дрон летит к этой замороженной точке — иначе при перепланировании
-        # A* (машина становится pass-able когда drone уже наверху) look-ahead
-        # переключается скачком, дрон сворачивает по дуге вбок.
-        self._climb_la_x: float | None = None
-        self._climb_la_y: float | None = None
+        # Pub yaw (рад) в момент активации/handoff geom climb. Замораживается
+        # КАК НАПРАВЛЕНИЕ (не точка): atan2(la - drone) в момент trigger. Точка
+        # давала «360 поворот» когда дрон приближался к ней или проходил мимо
+        # (atan2 от маленького вектора крутится скачками). Фиксированный угол
+        # → стабильный курс весь climb. Пересчитывается на handoff.
+        self._climb_pub_yaw: float | None = None
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
         self._waypoints:         list              = []
@@ -476,8 +476,7 @@ class LocalPlanner(Node):
         self._no_candidate_ticks    = 0
         self._climb_source          = None
         self._climb_yaw_at_trigger  = None
-        self._climb_la_x            = None
-        self._climb_la_y            = None
+        self._climb_pub_yaw         = None
 
     def _estimate_sector_obstacle(
         self,
@@ -1136,7 +1135,9 @@ class LocalPlanner(Node):
                         self._climb_z = geom_climb_z
                     la_freeze = self._lookahead_target(px, py)
                     if la_freeze is not None:
-                        self._climb_la_x, self._climb_la_y = la_freeze
+                        self._climb_pub_yaw = math.atan2(
+                            la_freeze[1] - py, la_freeze[0] - px
+                        )
                 else:
                     self.get_logger().info(
                         f'3D AVOID (geom): обогнал препятствие на '
@@ -1167,9 +1168,11 @@ class LocalPlanner(Node):
                 self._climb_z               = geom_climb_z
                 la_freeze = self._lookahead_target(px, py)
                 if la_freeze is not None:
-                    self._climb_la_x, self._climb_la_y = la_freeze
+                    self._climb_pub_yaw = math.atan2(
+                        la_freeze[1] - py, la_freeze[0] - px
+                    )
                 else:
-                    self._climb_la_x = self._climb_la_y = None
+                    self._climb_pub_yaw = goal_angle
             else:
                 # Уже в semantic climb, геометрия видит препятствие выше —
                 # подстрахуемся, поднимем climb_z. obj_xy/source не трогаем.
@@ -1226,23 +1229,18 @@ class LocalPlanner(Node):
                 f'safe_dist={safe:.2f}m, dist_to_goal={dist_2d:.2f}m, blocked={blocked}'
             )
 
-        # Геометрический climb: летим горизонтально к замороженной look-ahead
-        # точке (взятой в момент активации/handoff). Без заморозки A* перестраивал
-        # путь по мере прохождения машины, look-ahead перескакивал, дрон сворачивал
-        # по дуге. С заморозкой курс на эту точку держится весь climb.
-        # Fallback: если заморозить не удалось (нет /global_path), берём свежий
-        # lookahead, иначе goal_angle.
+        # Геометрический climb: летим горизонтально по ЗАМОРОЖЕННОМУ yaw —
+        # направлению на look-ahead (12м) в момент trigger/handoff. Угол —
+        # константа весь climb: дрон НЕ крутится при подходе к look-ahead-точке
+        # (atan2 от маленького вектора давал 360-эффект). Fallback на goal_angle
+        # если в момент trigger не было /global_path.
         # Семантический climb оставляем как раньше — там VFH-yaw отработал в
         # 88/90 миссий (memory project_3d_avoid_lock_fix_2026-05-13).
         if self._in_climb and self._climb_source == 'geometric':
-            if self._climb_la_x is not None and self._climb_la_y is not None:
-                pub_yaw = math.atan2(self._climb_la_y - py, self._climb_la_x - px)
+            if self._climb_pub_yaw is not None:
+                pub_yaw = self._climb_pub_yaw
             else:
-                la = self._lookahead_target(px, py)
-                if la is not None:
-                    pub_yaw = math.atan2(la[1] - py, la[0] - px)
-                else:
-                    pub_yaw = goal_angle
+                pub_yaw = goal_angle
             pub_v_east  = speed * math.cos(pub_yaw)
             pub_v_north = speed * math.sin(pub_yaw)
         else:
