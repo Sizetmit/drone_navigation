@@ -35,17 +35,21 @@ PX4 (mission стартует с (0,0)), поэтому никакой TF не �
 """
 
 import math
+import os
 import time
 from collections import deque
 
 import numpy as np
 import rclpy
+import yaml
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid, Path
 from px4_msgs.msg import VehicleLocalPosition
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Bool
+from vision_msgs.msg import Detection3DArray
 
 from uav_nav.algorithms.astar import astar_2d
 
@@ -70,6 +74,15 @@ _CLOUD_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
 )
+
+# TTL (с) для семантических vertical-passable детекций. Пока YOLO видел машину
+# (или другой allow_vertical=true класс) последние N секунд — считаем что в её
+# зоне можно «пролететь сверху», и обнуляем inflated grid в радиусе её inflation.
+# 30с покрывает прохождение точки и возврат: drone на cruise 2 м/с пройдёт
+# 60м за это время, на обратном пути YOLO снова детектит ту же машину и TTL
+# обновляется. Если уменьшить — A* может «забыть» что машина перелётная и
+# начать обходить её на обратном пути.
+_SEMANTIC_VERTICAL_TTL = 30.0
 
 
 def _inflate_grid(obstacles: np.ndarray, radius_cells: int) -> np.ndarray:
@@ -286,6 +299,61 @@ def _line_of_sight(p1: tuple[int, int], p2: tuple[int, int], grid: np.ndarray) -
     return True
 
 
+def _load_semantic_rules(logger) -> dict:
+    """Загрузка config/semantic_rules.yaml — нужен mapping class_id →
+    allow_vertical_avoidance/inflation_radius. Без правил Fix H не работает:
+    мы не знаем какие классы можно «прорезать» через A*. При ошибке отдаём
+    fallback с пустым словарём (поведение global_planner как до Fix H)."""
+    try:
+        pkg = get_package_share_directory('uav_nav')
+        path = os.path.join(pkg, 'config', 'semantic_rules.yaml')
+    except Exception as e:
+        logger.warn(f'semantic_rules: пакет не найден ({e}), Fix H отключён')
+        return {}
+    if not os.path.isfile(path):
+        logger.warn(f'semantic_rules: {path} не найден, Fix H отключён')
+        return {}
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = yaml.safe_load(f) or {}
+        rules = data.get('semantic_rules', {})
+        if not isinstance(rules, dict):
+            raise ValueError('semantic_rules не словарь')
+        n_vert = sum(1 for r in rules.values()
+                     if isinstance(r, dict)
+                     and r.get('allow_vertical_avoidance', False))
+        logger.info(
+            f'semantic_rules: {len(rules)} правил, {n_vert} с allow_vertical=true'
+        )
+        return rules
+    except Exception as e:
+        logger.error(f'semantic_rules: ошибка чтения ({e}), Fix H отключён')
+        return {}
+
+
+def _clear_disk(grid: np.ndarray, row: int, col: int, radius_cells: int) -> int:
+    """Обнулить ячейки в круге радиуса radius_cells вокруг (row, col) в grid.
+    Возвращает число очищенных (ранее ≠ 0) ячеек. Используется для Fix H:
+    вырезать «карман» в inflated grid вокруг semantic obs allow_vertical=true,
+    чтобы A* построил прямую через них (drone перелетит через geom climb)."""
+    if radius_cells <= 0:
+        return 0
+    rows, cols = grid.shape
+    r0 = max(0, row - radius_cells)
+    r1 = min(rows, row + radius_cells + 1)
+    c0 = max(0, col - radius_cells)
+    c1 = min(cols, col + radius_cells + 1)
+    if r0 >= r1 or c0 >= c1:
+        return 0
+    rr = np.arange(r0, r1)[:, None] - row
+    cc = np.arange(c0, c1)[None, :] - col
+    mask = (rr * rr + cc * cc) <= radius_cells * radius_cells
+    sub  = grid[r0:r1, c0:c1]
+    cleared = int(np.sum((sub > 0) & mask))
+    sub[mask] = 0
+    return cleared
+
+
 def _simplify_path(
     path: list[tuple[int, int]],
     grid: np.ndarray,
@@ -333,7 +401,16 @@ def main(args=None):
         'px4_pos':          None,   # (x_enu, y_enu) — позиция из PX4 EKF (NED→ENU)
         'last_replan':      0.0,    # throttle для cloud_callback
         'slam_alert_until': 0.0,    # time.monotonic() — конец паузы после крэша SLAM
+        # Fix H: semantic obs с allow_vertical_avoidance=true. Список вида
+        # [(x, y, inflation_m, class_id, expire_monotonic), ...]. Каждое
+        # /semantic_obstacles обновляет TTL для текущих и добавляет новые.
+        # В try_plan() для них «вырезаются» ячейки в inflated grid → A* строит
+        # прямой путь через машины (drone перелетит через geom climb).
+        'vertical_obs':     [],
     }
+
+    # Маппинг class_id → правило (нужно знать allow_vertical / inflation).
+    semantic_rules = _load_semantic_rules(node.get_logger())
 
     # ── Паблишер пути ─────────────────────────────────────────────────────────
     path_pub = node.create_publisher(Path, '/global_path', 10)
@@ -388,6 +465,25 @@ def main(args=None):
         # Раздуть препятствия на радиус дрона
         radius_cells = max(0, int(math.ceil(inflation_radius / resolution)))
         inflated = _inflate_grid(obstacles, radius_cells)
+
+        # Fix H: вырезаем «карман» в inflated grid вокруг каждого активного
+        # vertical-passable semantic obs (машина/грузовик/мотоцикл — drone
+        # перелетит через geom climb в local_planner). A* поэтому строит
+        # прямой путь, LOS-simplify его не дробит.
+        now = time.monotonic()
+        active_vert = [o for o in state['vertical_obs'] if o[4] > now]
+        state['vertical_obs'] = active_vert
+        vert_cleared_total = 0
+        for vx, vy, v_infl, vcls, _exp in active_vert:
+            vr, vc = _world_to_grid(vx, vy, info)
+            v_radius_cells = max(1, int(math.ceil(v_infl / resolution)))
+            cleared = _clear_disk(inflated, vr, vc, v_radius_cells)
+            vert_cleared_total += cleared
+        if active_vert:
+            node.get_logger().info(
+                f'Fix H: {len(active_vert)} vertical-passable obs, '
+                f'обнулено {vert_cleared_total} ячеек в inflated grid'
+            )
 
         # Конвертировать мировые координаты → индексы ячеек
         start_rc = _world_to_grid(start_wx, start_wy, info)
@@ -597,12 +693,57 @@ def main(args=None):
             'SLAM crash alert получен, путь приостановлен на 3 сек'
         )
 
+    def semantic_callback(msg: Detection3DArray) -> None:
+        """Fix H: запоминаем vertical-passable detection (car, truck, bus
+        и др. с allow_vertical_avoidance=true). На основе TTL прокидываем
+        их в try_plan(), где они вырезают «карман» в inflated grid."""
+        if not semantic_rules:
+            return  # rules не загружены — Fix H отключён
+        now = time.monotonic()
+        # Удаляем устаревшие.
+        active = [o for o in state['vertical_obs'] if o[4] > now]
+        # Накладываем свежие детекции: matching по близости (≤1.5м) обновляет
+        # запись, иначе добавляется новая. Без matching список рос бы линейно
+        # с каждым кадром YOLO.
+        new_count = 0
+        refresh_count = 0
+        for det in msg.detections:
+            cls = det.results[0].hypothesis.class_id if det.results else ''
+            rule = semantic_rules.get(cls)
+            if not isinstance(rule, dict):
+                continue
+            if not rule.get('allow_vertical_avoidance', False):
+                continue
+            x = float(det.bbox.center.position.x)
+            y = float(det.bbox.center.position.y)
+            inflation = float(rule.get('inflation_radius', 1.5))
+            expire = now + _SEMANTIC_VERTICAL_TTL
+            matched = False
+            for i, (ox, oy, oi, ocls, _exp) in enumerate(active):
+                if math.hypot(x - ox, y - oy) <= 1.5 and cls == ocls:
+                    active[i] = (x, y, inflation, cls, expire)
+                    matched = True
+                    refresh_count += 1
+                    break
+            if not matched:
+                active.append((x, y, inflation, cls, expire))
+                new_count += 1
+        state['vertical_obs'] = active
+        if (new_count > 0 or refresh_count > 0) and state['goal'] is not None:
+            # Перепланируем если в кеше что-то изменилось — drone должен
+            # быстро переключиться на прямой путь когда YOLO распознала
+            # машину впереди.
+            if time.monotonic() - state['last_replan'] >= 1.0:
+                state['last_replan'] = time.monotonic()
+                try_plan()
+
     # ── Подписки ──────────────────────────────────────────────────────────────
     node.create_subscription(OccupancyGrid,        '/rtabmap/map',                       map_callback,        _MAP_QOS)
     node.create_subscription(PointCloud2,          '/rtabmap/cloud_obstacles',           cloud_callback,      _CLOUD_QOS)
     node.create_subscription(PoseStamped,          '/goal_pose',                         goal_callback,       10)
     node.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', px4_pos_callback,    _PX4_QOS)
     node.create_subscription(Bool,                 '/slam_crash_alert',                  slam_crash_callback, 10)
+    node.create_subscription(Detection3DArray,     '/semantic_obstacles',                semantic_callback,   10)
 
     # ── Периодический ретрай ──────────────────────────────────────────────────
     # Нужен если: цель задана, но TF был недоступен в момент goal_callback,
