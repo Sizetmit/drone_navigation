@@ -533,6 +533,58 @@ class LocalPlanner(Node):
         h_world = float(np.nanmax(world_z))
         return obs_dist, h_world
 
+    def _path_blocked_above(self, yaw: float, target_dist: float, pz: float,
+                            depth_angles: np.ndarray, margin: float) -> bool:
+        """True если в depth-секторе ±_GEOM_SECTOR_HALF от yaw есть пиксели
+        с world_z ≥ pz − margin на расстоянии ≤ target_dist. То есть «по
+        прямой к точке на target_dist что-то торчит выше нашей высоты».
+        Используется для runtime LOS-проверки поверх низких препятствий.
+        Возвращает False если данных нет (трактуем как «не блокировано»)."""
+        img = self._depth_image
+        fy  = self._cam_fy
+        cy_ = self._cam_cy
+        if img is None or fy is None or cy_ is None:
+            return False
+        if depth_angles is None or len(depth_angles) != img.shape[1]:
+            return False
+        diff = (depth_angles - yaw + math.pi) % (2.0 * math.pi) - math.pi
+        col_mask = np.abs(diff) <= _GEOM_SECTOR_HALF
+        if not col_mask.any():
+            return False
+        sub = img[:, col_mask]                              # H × M
+        valid = np.isfinite(sub) & (sub <= target_dist)
+        if not valid.any():
+            return False
+        rows = np.arange(sub.shape[0], dtype=np.float64)[:, None]
+        d_face  = np.where(valid, sub, np.nan)
+        world_z = pz - (rows - cy_) * d_face / fy
+        world_z = np.where(world_z > _GEOM_GROUND_THRESHOLD, world_z, np.nan)
+        if not np.isfinite(world_z).any():
+            return False
+        h_max = float(np.nanmax(world_z))
+        return h_max >= (pz - margin)
+
+    def _los_climb_target(self, px: float, py: float, pz: float,
+                          depth_angles: np.ndarray,
+                          margin: float) -> 'tuple[float, float] | None':
+        """Runtime LOS-выбор цели для climb. Пробегает waypoints с конца,
+        возвращает (yaw, dist) самой ДАЛЬНЕЙ точки, до которой по прямой нет
+        препятствий выше pz − margin (т.е. дрон пролетит над ними).
+        Возвращает None если waypoints пусты или ничего не подходит."""
+        wps = self._waypoints
+        if not wps:
+            return None
+        for wx, wy, _ in reversed(wps):
+            dx = wx - px
+            dy = wy - py
+            dist = math.hypot(dx, dy)
+            if dist < 1.0:
+                continue
+            yaw_to = math.atan2(dy, dx)
+            if not self._path_blocked_above(yaw_to, dist, pz, depth_angles, margin):
+                return yaw_to, dist
+        return None
+
     def _lookahead_target(self, px: float, py: float) -> 'tuple[float, float] | None':
         """Точка на A*-пути в _LOOKAHEAD_DIST впереди дрона (XY).
 
@@ -1145,11 +1197,19 @@ class LocalPlanner(Node):
                     self._climb_obj_y          = geom_obs_y
                     if geom_climb_z > (self._climb_z or 0.0):
                         self._climb_z = geom_climb_z
-                    la_freeze = self._lookahead_target(px, py)
-                    if la_freeze is not None:
-                        self._climb_pub_yaw = math.atan2(
-                            la_freeze[1] - py, la_freeze[0] - px
-                        )
+                    # Handoff: пересчитываем pub_yaw через LOS на новое
+                    # положение дрона / высоту. Fallback на lookahead → текущий.
+                    target_pz = max(self._climb_z or pz, pz)
+                    los = self._los_climb_target(px, py, target_pz,
+                                                 depth_angles_arr, _VERT_SAFETY_MARGIN)
+                    if los is not None:
+                        self._climb_pub_yaw, _ = los
+                    else:
+                        la_freeze = self._lookahead_target(px, py)
+                        if la_freeze is not None:
+                            self._climb_pub_yaw = math.atan2(
+                                la_freeze[1] - py, la_freeze[0] - px
+                            )
                     # release-check yaw синхронизируется с pub_yaw —
                     # along-проекция считается вдоль курса полёта.
                     self._climb_yaw_at_trigger = (self._climb_pub_yaw
@@ -1182,13 +1242,27 @@ class LocalPlanner(Node):
                 self._climb_obj_x           = geom_obs_x
                 self._climb_obj_y           = geom_obs_y
                 self._climb_z               = geom_climb_z
-                la_freeze = self._lookahead_target(px, py)
-                if la_freeze is not None:
-                    self._climb_pub_yaw = math.atan2(
-                        la_freeze[1] - py, la_freeze[0] - px
+                # Runtime LOS: пробуем найти самую дальнюю waypoint-точку,
+                # к которой нет препятствий выше нашей climb-высоты. Если LOS
+                # ничего не даёт (нет depth, нет waypoints, всё блокировано) —
+                # fallback на lookahead 12м, затем goal_angle.
+                target_pz = max(geom_climb_z, pz)
+                los = self._los_climb_target(px, py, target_pz,
+                                             depth_angles_arr, _VERT_SAFETY_MARGIN)
+                if los is not None:
+                    self._climb_pub_yaw, los_dist = los
+                    self.get_logger().info(
+                        f'  LOS: waypoint в {los_dist:.1f}м, yaw='
+                        f'{math.degrees(self._climb_pub_yaw):.0f}°'
                     )
                 else:
-                    self._climb_pub_yaw = goal_angle
+                    la_freeze = self._lookahead_target(px, py)
+                    if la_freeze is not None:
+                        self._climb_pub_yaw = math.atan2(
+                            la_freeze[1] - py, la_freeze[0] - px
+                        )
+                    else:
+                        self._climb_pub_yaw = goal_angle
                 # release-check yaw синхронизирован с pub_yaw — along-проекция
                 # считается вдоль курса полёта, не VFH yaw_smoothed.
                 self._climb_yaw_at_trigger  = self._climb_pub_yaw
