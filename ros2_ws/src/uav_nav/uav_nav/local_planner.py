@@ -103,7 +103,9 @@ _GEOM_FACE_DEPTH_BAND   = 1.0
 # Дистанция look-ahead вдоль A*-пути (м): при geometric climb yaw считается на
 # точку в этой точке впереди, а не на ближайший waypoint. Так дрон СРЕЗАЕТ
 # обходные точки A* поверх низкого препятствия, а не следует ему горизонтально.
-_LOOKAHEAD_DIST         = 6.0
+# 12м (а не 6м) выводит точку ЗА обходной «горб» A* вокруг машины — дрон летит
+# прямо во время climb, а не по дуге вбок к обходной точке.
+_LOOKAHEAD_DIST         = 12.0
 # Запас (м) вдоль goal-направления при выходе из geometric climb. Дрон считается
 # «перелетел» только когда его проекция за obj > этого. Без запаса дрон опускался
 # над хвостом препятствия (длинная машина/пикап) и петлял.
@@ -230,6 +232,12 @@ class LocalPlanner(Node):
         # release-check считает along-проекцию (drone - obj_at_trigger)·yaw_at_trigger.
         # Без заморозки yaw меняется тик-к-тику от VFH, проекция врёт.
         self._climb_yaw_at_trigger: float | None = None
+        # Lookahead-точка (ENU) в момент активации/handoff geom climb. На время
+        # climb дрон летит к этой замороженной точке — иначе при перепланировании
+        # A* (машина становится pass-able когда drone уже наверху) look-ahead
+        # переключается скачком, дрон сворачивает по дуге вбок.
+        self._climb_la_x: float | None = None
+        self._climb_la_y: float | None = None
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
         self._waypoints:         list              = []
@@ -468,6 +476,8 @@ class LocalPlanner(Node):
         self._no_candidate_ticks    = 0
         self._climb_source          = None
         self._climb_yaw_at_trigger  = None
+        self._climb_la_x            = None
+        self._climb_la_y            = None
 
     def _estimate_sector_obstacle(
         self,
@@ -1124,6 +1134,9 @@ class LocalPlanner(Node):
                     self._climb_yaw_at_trigger = yaw_smoothed
                     if geom_climb_z > (self._climb_z or 0.0):
                         self._climb_z = geom_climb_z
+                    la_freeze = self._lookahead_target(px, py)
+                    if la_freeze is not None:
+                        self._climb_la_x, self._climb_la_y = la_freeze
                 else:
                     self.get_logger().info(
                         f'3D AVOID (geom): обогнал препятствие на '
@@ -1152,6 +1165,11 @@ class LocalPlanner(Node):
                 self._climb_obj_x           = geom_obs_x
                 self._climb_obj_y           = geom_obs_y
                 self._climb_z               = geom_climb_z
+                la_freeze = self._lookahead_target(px, py)
+                if la_freeze is not None:
+                    self._climb_la_x, self._climb_la_y = la_freeze
+                else:
+                    self._climb_la_x = self._climb_la_y = None
             else:
                 # Уже в semantic climb, геометрия видит препятствие выше —
                 # подстрахуемся, поднимем climb_z. obj_xy/source не трогаем.
@@ -1208,19 +1226,23 @@ class LocalPlanner(Node):
                 f'safe_dist={safe:.2f}m, dist_to_goal={dist_2d:.2f}m, blocked={blocked}'
             )
 
-        # Геометрический climb: летим горизонтально по «направлению миссии» —
-        # на look-ahead точку A*-пути в ~6м впереди, а не на ближайший waypoint.
-        # Это позволяет СРЕЗАТЬ обходные waypoints A*, построенные вокруг
-        # низкого препятствия (A* видит его непролетаемым, мы — нет).
-        # Fallback на goal_angle если /global_path ещё не пришёл.
+        # Геометрический climb: летим горизонтально к замороженной look-ahead
+        # точке (взятой в момент активации/handoff). Без заморозки A* перестраивал
+        # путь по мере прохождения машины, look-ahead перескакивал, дрон сворачивал
+        # по дуге. С заморозкой курс на эту точку держится весь climb.
+        # Fallback: если заморозить не удалось (нет /global_path), берём свежий
+        # lookahead, иначе goal_angle.
         # Семантический climb оставляем как раньше — там VFH-yaw отработал в
         # 88/90 миссий (memory project_3d_avoid_lock_fix_2026-05-13).
         if self._in_climb and self._climb_source == 'geometric':
-            la = self._lookahead_target(px, py)
-            if la is not None:
-                pub_yaw = math.atan2(la[1] - py, la[0] - px)
+            if self._climb_la_x is not None and self._climb_la_y is not None:
+                pub_yaw = math.atan2(self._climb_la_y - py, self._climb_la_x - px)
             else:
-                pub_yaw = goal_angle
+                la = self._lookahead_target(px, py)
+                if la is not None:
+                    pub_yaw = math.atan2(la[1] - py, la[0] - px)
+                else:
+                    pub_yaw = goal_angle
             pub_v_east  = speed * math.cos(pub_yaw)
             pub_v_north = speed * math.sin(pub_yaw)
         else:
