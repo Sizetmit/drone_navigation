@@ -88,6 +88,13 @@ _SEMANTIC_VERTICAL_TTL = 30.0
 # 0.6 балансирует recall и safety: машины распознаются стабильно >0.7, стены
 # обычно не получают такой confidence для «car» класса.
 _SEMANTIC_MIN_SCORE     = 0.6
+# Fix I (z-aware inflation): точки cloud с z >= _HIGH_OBSTACLE_Z считаются
+# «явно стенами/потолком» (выше любой машины — max_object_height=3.0м). Они
+# получают ДОПОЛНИТЕЛЬНЫЙ inflation поверх обычного, чтобы A* строил путь
+# подальше — иначе depth-камера ловит верх стены в близкой зоне и local_planner
+# делает ложный climb-trigger.
+_HIGH_OBSTACLE_Z        = 2.5    # м — порог «явно стена»
+_HIGH_OBSTACLE_EXTRA_M  = 0.5    # м — дополнительный отступ (итого ≈0.7м)
 
 
 def _inflate_grid(obstacles: np.ndarray, radius_cells: int) -> np.ndarray:
@@ -470,6 +477,27 @@ def main(args=None):
         # Раздуть препятствия на радиус дрона
         radius_cells = max(0, int(math.ceil(inflation_radius / resolution)))
         inflated = _inflate_grid(obstacles, radius_cells)
+
+        # Fix I (z-aware inflation): для «явно высоких» препятствий (z ≥ 2.5м —
+        # стены, потолок) добавляем больший inflate. Без этого drone проходит в
+        # 20см от стены, depth-камера ловит её в близкой зоне и local_planner
+        # делает ложный climb-trigger («залазит на стену»). Машины (max_height
+        # ≈1.8м) под порог не попадают — их инфлэйт остаётся обычным (и они
+        # вырезаются Fix H для allow_vertical).
+        high_obstacles = _cloud_to_binary(state['cloud'], info,
+                                          z_min=_HIGH_OBSTACLE_Z)
+        if int(high_obstacles.sum()) > 0:
+            high_radius_m = inflation_radius + _HIGH_OBSTACLE_EXTRA_M
+            high_radius_cells = max(1, int(math.ceil(high_radius_m / resolution)))
+            inflated_high = _inflate_grid(high_obstacles, high_radius_cells)
+            before = int((inflated > 0).sum())
+            inflated = np.maximum(inflated, inflated_high)
+            after = int((inflated > 0).sum())
+            node.get_logger().info(
+                f'Fix I: high-obs z≥{_HIGH_OBSTACLE_Z:.1f}м, '
+                f'extra inflate +{_HIGH_OBSTACLE_EXTRA_M:.1f}м, '
+                f'+{after - before} занятых ячеек'
+            )
 
         # Fix H: вырезаем «карман» в inflated grid вокруг каждого активного
         # vertical-passable semantic obs (машина/грузовик/мотоцикл — drone
