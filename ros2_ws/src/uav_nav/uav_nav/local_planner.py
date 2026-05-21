@@ -151,6 +151,12 @@ _GEOM_RELEASE_CLEAR_TICKS = 5
 # drone уже наверху, ему достаточно 0.3м зазора над препятствием. Иначе LOS
 # принимает каждую стену рядом за блок и крутит drone по боковым waypoint.
 _LOS_MARGIN_IN_CLIMB    = 0.3
+# Минимум тиков descent-hold после release/abort climb. Драйв: pub_yaw держится
+# на goal_angle пока (timer > 0 OR pz > tz+tol). Без таймера emergency abort на
+# малой высоте (pz≈1.6, tz=1.5 → pz < tz+0.4) сразу выходит в else-ветку, и
+# yaw_smoothed от VFH разворачивает drone в сторону. 30 тиков = 3с — drone
+# успевает чуть отлететь от облёта и стабилизироваться, потом VFH возвращается.
+_DESCENT_HOLD_MIN_TICKS = 30
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -261,13 +267,12 @@ class LocalPlanner(Node):
         # → стабильный курс весь climb. Пересчитывается на handoff.
         self._climb_pub_yaw: float | None = None
         # Флаг: drone в процессе спуска после release/abort geom или semantic
-        # climb. Пока True и pz > tz+tolerance — pub_yaw считается каждый тик
-        # как atan2 на _lookahead_target (направление миссии вперёд), а не
-        # на yaw_smoothed от VFH (VFH у края препятствия дёргает курс ±70°).
-        # Замороженный _climb_pub_yaw здесь не годится: к моменту release
-        # waypoint уже сменился, и старый угол смотрит на устаревшую точку.
-        # Сбрасывается когда pz достиг flight_altitude.
-        self._in_descent_hold:   bool              = False
+        # climb. Пока True — pub_yaw = goal_angle (направление на current_target),
+        # а не yaw_smoothed от VFH (тот у края препятствия дёргает курс ±70°,
+        # иногда выбирает backward sector — drone летит назад → петля у пикапа).
+        # Сбрасывается когда _descent_hold_ticks_remaining=0 И pz<=tz+tol.
+        self._in_descent_hold:           bool      = False
+        self._descent_hold_ticks_remaining: int    = 0
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
         self._waypoints:         list              = []
@@ -441,6 +446,7 @@ class LocalPlanner(Node):
                 self._climb_yaw_at_trigger  = None
                 self._climb_pub_yaw         = None
                 self._in_descent_hold       = False
+                self._descent_hold_ticks_remaining = 0
                 self._no_candidate_ticks    = 0
                 self._last_slow_class       = None
         self._mission_state = new_state
@@ -500,14 +506,14 @@ class LocalPlanner(Node):
         return best
 
     def _reset_climb(self) -> None:
-        # Активируем descent-hold: пока drone выше flight_altitude, лицо
-        # считаем каждый тик как atan2 на lookahead-точку миссии. Иначе
-        # после release pub_yaw переключился бы на yaw_smoothed от VFH, и
-        # дрон поворачивался лицом вбок во время «ныряния» с края препятствия
-        # (а потом — новый climb уже не в направлении миссии → возможен
-        # удар в person/стену сбоку).
+        # Активируем descent-hold: pub_yaw держится на goal_angle (направление
+        # на current_target) пока таймер не истечёт И drone не опустится.
+        # Таймер нужен для emergency abort на малой высоте (pz≈1.6, tz=1.5):
+        # без него pz < tz+tol → сразу else-ветка → yaw_smoothed от VFH
+        # разворачивает drone в backward sector → петля у пикапа.
         if self._in_climb:
             self._in_descent_hold = True
+            self._descent_hold_ticks_remaining = _DESCENT_HOLD_MIN_TICKS
         self._in_climb              = False
         self._climb_z               = None
         self._climb_class           = None
@@ -680,23 +686,6 @@ class LocalPlanner(Node):
             prev_x, prev_y = wx, wy
         last = wps[-1]
         return last[0], last[1]
-
-    def _mission_lookahead_yaw(self, px: float, py: float,
-                                fallback: float) -> float:
-        """Yaw на _lookahead_target (точка миссии на 12м впереди по A*-пути).
-        Используется для facing-direction во время semantic climb и descent-hold,
-        чтобы дрон смотрел туда, куда летит миссия, а не на yaw_smoothed от
-        VFH (тот у края препятствия дёргается на ±70°). Velocity при этом
-        остаётся от VFH — обход препятствий продолжает работать. Fallback —
-        обычно goal_angle на current_target."""
-        la = self._lookahead_target(px, py)
-        if la is None:
-            return fallback
-        dx = la[0] - px
-        dy = la[1] - py
-        if math.hypot(dx, dy) < 1e-3:
-            return fallback
-        return math.atan2(dy, dx)
 
     def _obstacle_on_path(self, px: float, py: float,
                           obs_x: float, obs_y: float) -> bool:
@@ -1188,7 +1177,20 @@ class LocalPlanner(Node):
                 # высокие (≥ max) НЕ триггерим — горизонтальный VFH-обход.
                 required_z = geom_obs_height + margin
                 borderline_z = _GEOM_BORDERLINE_FACTOR * max_h
+                # Low-obstacle gate: если top препятствия ниже cruise altitude
+                # (tz waypoint), drone уже физически выше → climb не нужен.
+                # Без этого триггерились фантомные climb на старте, на хвостах
+                # машин (h=1.0-1.3м при flight_alt=1.5м), которые drone и так
+                # перелетает. Цена: для миссий с tz=0.5 (низкий полёт) climb
+                # будет триггериться больше — но это редкий сценарий.
+                low_obstacle = geom_obs_height < tz
+                if low_obstacle and self._diag_counter % 20 == 0 and on_path:
+                    self.get_logger().info(
+                        f'GEOM low-obs: h={geom_obs_height:.2f}м < tz={tz:.2f}м '
+                        f'— skip climb (drone уже выше)'
+                    )
                 if (not class_veto
+                        and not low_obstacle
                         and on_path
                         and geom_obs_dist < trig_d
                         and geom_obs_dist <= far_d
@@ -1431,6 +1433,15 @@ class LocalPlanner(Node):
         # если в момент trigger не было /global_path.
         # Семантический climb оставляем как раньше — там VFH-yaw отработал в
         # 88/90 миссий (memory project_3d_avoid_lock_fix_2026-05-13).
+        # Descent-hold активен пока таймер не истёк ИЛИ drone выше tz+tol.
+        # Когда оба условия False — release: yaw возвращается к VFH.
+        if self._in_descent_hold:
+            if self._descent_hold_ticks_remaining > 0:
+                self._descent_hold_ticks_remaining -= 1
+            if (self._descent_hold_ticks_remaining == 0
+                    and pz <= tz + _VERT_HEIGHT_TOLERANCE):
+                self._in_descent_hold = False
+
         if self._in_climb and self._climb_source == 'geometric':
             if self._climb_pub_yaw is not None:
                 pub_yaw = self._climb_pub_yaw
@@ -1439,30 +1450,29 @@ class LocalPlanner(Node):
             pub_v_east  = speed * math.cos(pub_yaw)
             pub_v_north = speed * math.sin(pub_yaw)
         elif self._in_climb:
-            # Semantic climb: лицо на lookahead-точку миссии, а не на
+            # Semantic climb: лицо на goal_angle (current_target), а не на
             # yaw_smoothed от VFH. VFH у края препятствия резко меняет
-            # свободный сектор (новые obstacle-точки в profile появляются и
-            # пропадают каждый тик) → yaw_smoothed уходит на ±70°, drone
-            # крутится. Lookahead = направление дальней точки A*-пути —
-            # стабильно указывает «куда летим». Velocity от VFH —
-            # обход препятствий продолжает работать.
-            pub_yaw = self._mission_lookahead_yaw(px, py, goal_angle)
+            # свободный сектор и может выбрать backward → drone разворачивается.
+            # goal_angle = направление на current_target, всегда вперёд по
+            # миссии (mission_flight гарантирует). Lookahead убрали — он мог
+            # вернуть точку позади drone, если waypoints[best_i:]=[last] и
+            # last за дроном. Velocity от VFH — обход препятствий работает.
+            pub_yaw = goal_angle
             pub_v_east  = v_east
             pub_v_north = v_north
-        elif self._in_descent_hold and pz > tz + _VERT_HEIGHT_TOLERANCE:
-            # Спуск после release/abort climb: yaw на lookahead каждый тик
-            # (а не замороженный climb_pub_yaw — он смотрит на устаревшую
-            # точку, к моменту release waypoint уже сменился). Без этого
-            # драйв 1: drone разворачивается лицом вбок во время «ныряния».
-            # Драйв 2: новый climb триггерится в этом ложном направлении
-            # → drone летит в person/стену сбоку.
-            pub_yaw = self._mission_lookahead_yaw(px, py, goal_angle)
+        elif self._in_descent_hold:
+            # Спуск после release/abort climb: pub_yaw = goal_angle. Без этого
+            # драйв 1: drone разворачивается лицом вбок/назад во время «ныряния»
+            # (VFH видит пикап в depth как «впереди близко» и выбирает backward).
+            # Драйв 2: drone движется назад → опять над пикапом → новый climb →
+            # петля. С goal_angle drone смотрит вперёд; velocity всё ещё VFH —
+            # обход других препятствий (person/стены) продолжает работать.
+            pub_yaw = goal_angle
             pub_v_east  = v_east
             pub_v_north = v_north
         else:
-            # Cruise (drone на flight_altitude, нет climb) — обычный VFH.
-            if self._in_descent_hold:
-                self._in_descent_hold = False
+            # Cruise (drone на flight_altitude, нет climb, нет descent-hold) —
+            # обычный VFH с yaw=velocity direction.
             pub_yaw     = yaw_smoothed
             pub_v_east  = v_east
             pub_v_north = v_north
