@@ -129,6 +129,17 @@ _GEOM_CLASS_VETO_RADIUS = 2.0
 # дрон не «ныряет» резко при возврате к flight_altitude или при опускании climb_z.
 # Подъём не ограничиваем — безопаснее всегда уходить вверх максимально быстро.
 _MAX_DESCEND_RATE       = 0.5
+# Минимальный delta climb_z над текущей высотой (м). Если obs.h + margin даёт
+# climb всего на 0.1-0.2м выше pz — это бессмысленный «дёргающий» climb на
+# низкие объекты (борта, мелкая сцена 0.5-0.7м). Триггерим только если climb
+# даст хотя бы _GEOM_MIN_CLIMB_DELTA подъём.
+_GEOM_MIN_CLIMB_DELTA   = 0.3
+# Тики «впереди свободно» нужные для release climb. _climb_should_release по
+# along-проекции срабатывает когда drone проехал obj_at_trigger на 1м — но для
+# длинной машины это значит drone ВСЁ ЕЩЁ над её серединой. Спускать рано →
+# capot/крыша. Дополнительно ждём чтобы depth N тиков подряд не давал
+# препятствия на climb-высоте (no_candidate_ticks >= этого).
+_GEOM_RELEASE_CLEAR_TICKS = 5
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -1135,7 +1146,7 @@ class LocalPlanner(Node):
                         and on_path
                         and geom_obs_dist < trig_d
                         and geom_obs_dist <= far_d
-                        and required_z > pz):
+                        and required_z > pz + _GEOM_MIN_CLIMB_DELTA):
                     if geom_obs_height < borderline_z:
                         geom_climb_z = required_z
                     elif geom_obs_height < max_h and self._diag_counter % 20 == 0:
@@ -1240,12 +1251,16 @@ class LocalPlanner(Node):
                     self._climb_yaw_at_trigger = (self._climb_pub_yaw
                                                   if self._climb_pub_yaw is not None
                                                   else yaw_smoothed)
-                else:
+                elif self._no_candidate_ticks >= _GEOM_RELEASE_CLEAR_TICKS:
                     self.get_logger().info(
                         f'3D AVOID (geom): обогнал препятствие на '
-                        f'{_GEOM_TAIL_CLEARANCE:.1f}м → возврат к высоте {tz:.1f}м'
+                        f'{_GEOM_TAIL_CLEARANCE:.1f}м + {_GEOM_RELEASE_CLEAR_TICKS}т '
+                        f'свободно → возврат к высоте {tz:.1f}м'
                     )
                     self._reset_climb()
+                # else: along-проекция ≥ tail_clearance, но depth ещё видит
+                # препятствие на пути (длинная машина, drone над её серединой).
+                # Держим climb, ждём пока depth очистится.
             elif self._no_candidate_ticks >= _VERT_HOLD_TICKS:
                 self.get_logger().info(
                     f'3D AVOID (geom): fallback-timeout {_VERT_HOLD_TICKS}т без '
