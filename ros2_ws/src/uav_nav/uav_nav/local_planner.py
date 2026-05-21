@@ -260,6 +260,13 @@ class LocalPlanner(Node):
         # (atan2 от маленького вектора крутится скачками). Фиксированный угол
         # → стабильный курс весь climb. Пересчитывается на handoff.
         self._climb_pub_yaw: float | None = None
+        # Замороженный pub_yaw на время СПУСКА после release/abort geom climb.
+        # Сохраняется в _reset_climb из _climb_pub_yaw перед обнулением. Пока
+        # pz выше tz+tolerance — дрон держит лицо по этому курсу, не следуя
+        # yaw_smoothed от VFH (иначе у края препятствия VFH резко уводит лицо
+        # в сторону, дрон крутится во время «ныряния»). Очищается когда дрон
+        # снизился до flight_altitude — управление yaw возвращается VFH.
+        self._descent_pub_yaw: float | None = None
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
         self._waypoints:         list              = []
@@ -431,6 +438,8 @@ class LocalPlanner(Node):
                 self._climb_obj_y           = None
                 self._climb_source          = None
                 self._climb_yaw_at_trigger  = None
+                self._climb_pub_yaw         = None
+                self._descent_pub_yaw       = None
                 self._no_candidate_ticks    = 0
                 self._last_slow_class       = None
         self._mission_state = new_state
@@ -490,6 +499,12 @@ class LocalPlanner(Node):
         return best
 
     def _reset_climb(self) -> None:
+        # Сохраняем направление полёта в climb как descent_pub_yaw — пока drone
+        # спускается к flight_altitude, лицо держим по этому курсу. Без этого
+        # после _reset_climb pub_yaw переключался на yaw_smoothed от VFH, и
+        # дрон поворачивался вбок во время «ныряния» с края препятствия.
+        if self._climb_pub_yaw is not None:
+            self._descent_pub_yaw = self._climb_pub_yaw
         self._in_climb              = False
         self._climb_z               = None
         self._climb_class           = None
@@ -1404,7 +1419,21 @@ class LocalPlanner(Node):
             pub_v_east  = speed * math.cos(pub_yaw)
             pub_v_north = speed * math.sin(pub_yaw)
         else:
-            pub_yaw     = yaw_smoothed
+            # Спуск после release/abort geom climb: пока drone выше tz —
+            # держим лицо по замороженному направлению полёта из climb. Без
+            # этого VFH yaw_smoothed у края препятствия резко уходит вбок
+            # (новые obstacle-точки в profile меняют свободный сектор), и
+            # дрон крутится во время «ныряния». Velocity оставляем от VFH —
+            # обход препятствий продолжает работать. Когда pz достиг
+            # flight_altitude (tz + tolerance) — управление yaw возвращается
+            # VFH (descent_pub_yaw очищается).
+            if (self._descent_pub_yaw is not None
+                    and pz > tz + _VERT_HEIGHT_TOLERANCE):
+                pub_yaw = self._descent_pub_yaw
+            else:
+                if self._descent_pub_yaw is not None:
+                    self._descent_pub_yaw = None
+                pub_yaw = yaw_smoothed
             pub_v_east  = v_east
             pub_v_north = v_north
 
