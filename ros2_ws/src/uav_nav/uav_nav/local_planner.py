@@ -113,6 +113,21 @@ _GEOM_TAIL_CLEARANCE    = 1.0
 # вдоль курса и боковые объекты — geom climb триггерится только когда реально надо
 # перелететь. При жалобах: слишком строго → 2.0, слишком мягко → 1.0.
 _GEOM_PATH_CORRIDOR     = 1.5
+# Доля от geom_max_climb_height: препятствия с h ≥ этого * max считаются
+# «пограничными» — climb не запускается, переключаемся на горизонтальный VFH.
+# Иначе дрон зависает на лимите подъёма у стен/высоких машин и петляет вверх↔вниз.
+_GEOM_BORDERLINE_FACTOR = 0.8
+# Радиус (м) поиска semantic obs рядом с геом-точкой для class-veto. Если в этом
+# радиусе есть объект класса с allow_vertical_avoidance=false (person, default) —
+# climb запрещён. Прикрывает случай когда person не попал в конус person_veto
+# (боковой) или depth видит препятствие, которое YOLO классифицирует как «нельзя
+# сверху». 2.0м = типичный inflation_radius для person.
+_GEOM_CLASS_VETO_RADIUS = 2.0
+# Тики удержания climb_z после release без нового кандидата. Даёт время увидеть
+# следующее препятствие (например цепочка машин на 4-6м друг от друга) пока дрон
+# ещё на высоте — иначе мгновенный спуск создаёт пилу. 15 тиков × 0.1с = 1.5с,
+# дрон проходит ~4-5м на cruise=3 м/с. Если слишком долго не отпускает — 8 или 5.
+_POST_CLIMB_HOLD_TICKS  = 15
 
 SAFE_DIST       = 1.5   # м — минимальная безопасная дистанция до геометрического препятствия
 CRUISE_SPEED    = 3.0   # м/с — нормальная скорость на открытых участках
@@ -216,6 +231,12 @@ class LocalPlanner(Node):
         # release-check считает along-проекцию (drone - obj_at_trigger)·yaw_at_trigger.
         # Без заморозки yaw меняется тик-к-тику от VFH, проекция врёт.
         self._climb_yaw_at_trigger: float | None = None
+        # Счётчик post-climb hold: после _climb_should_release без нового
+        # кандидата держим climb_z ещё N тиков, чтобы дрон успел увидеть
+        # следующее препятствие на высоте (цепочка машин). Инициализируется
+        # _POST_CLIMB_HOLD_TICKS при старте/handoff geom climb, обнуляется
+        # _reset_climb.
+        self._post_climb_hold_counter: int = 0
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
         self._waypoints:         list              = []
@@ -446,14 +467,15 @@ class LocalPlanner(Node):
         return best
 
     def _reset_climb(self) -> None:
-        self._in_climb              = False
-        self._climb_z               = None
-        self._climb_class           = None
-        self._climb_obj_x           = None
-        self._climb_obj_y           = None
-        self._no_candidate_ticks    = 0
-        self._climb_source          = None
-        self._climb_yaw_at_trigger  = None
+        self._in_climb                 = False
+        self._climb_z                  = None
+        self._climb_class              = None
+        self._climb_obj_x              = None
+        self._climb_obj_y              = None
+        self._no_candidate_ticks       = 0
+        self._climb_source             = None
+        self._climb_yaw_at_trigger     = None
+        self._post_climb_hold_counter  = 0
 
     def _estimate_sector_obstacle(
         self,
@@ -963,20 +985,54 @@ class LocalPlanner(Node):
                 geom_obs_x = px + geom_obs_dist * math.cos(yaw_smoothed)
                 geom_obs_y = py + geom_obs_dist * math.sin(yaw_smoothed)
                 on_path = self._obstacle_on_path(px, py, geom_obs_x, geom_obs_y)
+                # Class-veto: рядом с геом-точкой есть semantic obs, чьё правило
+                # запрещает вертикальный обход (person, default/unknown). Тогда
+                # climb не запускается независимо от высоты — обход только 2D
+                # через VFH/inflation. person_veto уже отсекает person в конусе,
+                # но это покрывает person вне конуса и любые другие классы.
+                class_veto = False
+                veto_class = ''
+                for o in self._semantic_obs:
+                    if o.get('allow_vertical', False):
+                        continue
+                    if math.hypot(o['x'] - geom_obs_x,
+                                  o['y'] - geom_obs_y) <= _GEOM_CLASS_VETO_RADIUS:
+                        class_veto = True
+                        veto_class = o.get('class_id', '?')
+                        break
+                if class_veto and self._diag_counter % 40 == 0:
+                    self.get_logger().info(
+                        f'GEOM class-veto: {veto_class} рядом с геом-точкой '
+                        f'({geom_obs_x:.1f},{geom_obs_y:.1f}) '
+                        f'— skip climb, горизонтальный VFH'
+                    )
                 max_h   = float(self.get_parameter('geom_max_climb_height').value)
                 trig_d  = float(self.get_parameter('geom_climb_trigger_d').value)
                 margin  = float(self.get_parameter('geom_safety_margin').value)
                 far_d   = _GEOM_CLEAR_FACTOR * safe
                 # required_z — высота для чистого прохода над верхом.
                 # Триггерим только если obs на пути, близко (< trig_d), не далеко
-                # (≤ 3*safe), не выше max_h, и pz ещё не покрывает required_z.
+                # (≤ 3*safe), и pz ещё не покрывает required_z.
+                # Высотный гейт: только h < BORDERLINE_FACTOR*max_h (низкое,
+                # climb уверенно перелетит). Пограничные (BORDERLINE..max) и
+                # высокие (≥ max) НЕ триггерим — горизонтальный VFH-обход.
                 required_z = geom_obs_height + margin
-                if (on_path
+                borderline_z = _GEOM_BORDERLINE_FACTOR * max_h
+                if (not class_veto
+                        and on_path
                         and geom_obs_dist < trig_d
                         and geom_obs_dist <= far_d
-                        and geom_obs_height < max_h
                         and required_z > pz):
-                    geom_climb_z = required_z
+                    if geom_obs_height < borderline_z:
+                        geom_climb_z = required_z
+                    elif geom_obs_height < max_h and self._diag_counter % 20 == 0:
+                        # Пограничная высота — climb упрётся в лимит и начнёт
+                        # петлять. Логируем причину один раз в ~2с.
+                        self.get_logger().info(
+                            f'GEOM borderline: h={geom_obs_height:.2f}м ≥ '
+                            f'{_GEOM_BORDERLINE_FACTOR:.1f}*max ({borderline_z:.2f}м) '
+                            f'— skip climb, горизонтальный VFH'
+                        )
 
         if (geom_obs_dist is not None) and (self._diag_counter % 5 == 0):
             self.get_logger().info(
@@ -1027,11 +1083,40 @@ class LocalPlanner(Node):
                 self._no_candidate_ticks += 1
 
             if self._climb_should_release(px, py):
-                self.get_logger().info(
-                    f'3D AVOID (geom): обогнал препятствие на '
-                    f'{_GEOM_TAIL_CLEARANCE:.1f}м → возврат к высоте {tz:.1f}м'
-                )
-                self._reset_climb()
+                # Перед спуском проверяем, нет ли следующего низкого препятствия
+                # на пути. Если есть — handoff: переключаем активный obj_xy/yaw
+                # на новое, climb не прерываем. Иначе плотная цепочка машин даёт
+                # пилу подъём↔спуск↔подъём.
+                if geom_climb_z is not None:
+                    self.get_logger().info(
+                        f'3D AVOID (geom): handoff на новое препятствие '
+                        f'h={geom_obs_height:.2f}м dist={geom_obs_dist:.2f}м '
+                        f'obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) — climb продолжается'
+                    )
+                    self._climb_obj_x             = geom_obs_x
+                    self._climb_obj_y             = geom_obs_y
+                    self._climb_yaw_at_trigger    = yaw_smoothed
+                    if geom_climb_z > (self._climb_z or 0.0):
+                        self._climb_z = geom_climb_z
+                    self._post_climb_hold_counter = _POST_CLIMB_HOLD_TICKS
+                else:
+                    # Нет свежего кандидата — НЕ сбрасываем сразу. Держим
+                    # climb_z ещё _POST_CLIMB_HOLD_TICKS тиков, чтобы дрон
+                    # успел увидеть следующее препятствие на высоте.
+                    if self._post_climb_hold_counter > 0:
+                        self._post_climb_hold_counter -= 1
+                        if self._diag_counter % 20 == 0:
+                            self.get_logger().info(
+                                f'3D AVOID (geom): post-climb hold '
+                                f'{self._post_climb_hold_counter}/'
+                                f'{_POST_CLIMB_HOLD_TICKS}т'
+                            )
+                    else:
+                        self.get_logger().info(
+                            f'3D AVOID (geom): clear после post-climb hold → '
+                            f'возврат к высоте {tz:.1f}м'
+                        )
+                        self._reset_climb()
             elif self._no_candidate_ticks >= _VERT_HOLD_TICKS:
                 self.get_logger().info(
                     f'3D AVOID (geom): fallback-timeout {_VERT_HOLD_TICKS}т без '
@@ -1047,13 +1132,14 @@ class LocalPlanner(Node):
                     f'obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) → '
                     f'подъём с {pz:.1f}м до {geom_climb_z:.2f}м'
                 )
-                self._in_climb              = True
-                self._climb_source          = 'geometric'
-                self._climb_class           = 'geom'
-                self._climb_yaw_at_trigger  = yaw_smoothed
-                self._climb_obj_x           = geom_obs_x
-                self._climb_obj_y           = geom_obs_y
-                self._climb_z               = geom_climb_z
+                self._in_climb                = True
+                self._climb_source            = 'geometric'
+                self._climb_class             = 'geom'
+                self._climb_yaw_at_trigger    = yaw_smoothed
+                self._climb_obj_x             = geom_obs_x
+                self._climb_obj_y             = geom_obs_y
+                self._climb_z                 = geom_climb_z
+                self._post_climb_hold_counter = _POST_CLIMB_HOLD_TICKS
             else:
                 # Уже в semantic climb, геометрия видит препятствие выше —
                 # подстрахуемся, поднимем climb_z. obj_xy/source не трогаем.
