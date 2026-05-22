@@ -119,6 +119,13 @@ _GEOM_PATH_CORRIDOR     = 1.5
 # С 1.8м: только низкие машины (h<1.8 = car, bicycle) дают trigger, грузовики
 # и стены — горизонтальный VFH-обход (+ Fix I increased inflation для стен).
 _GEOM_BORDERLINE_FACTOR = 0.6
+# Per-tick abort порог в активном climb. Раньше совпадал с trigger gate (0.6 = 1.8м)
+# → depth-шум в зоне 1.6-2.0м на типичной машине h=1.8м давал спам activate↔abort
+# (v22 лог: 6 циклов за 9с на одной зоне). Гистерезис: trigger при h<1.8м, abort
+# при h≥2.2м. Шумовая зона 1.8-2.2 не дёргает state. Стены 2.8м: depth
+# недооценивает их как 1.5-2.0м издали → trigger не проходит (1.8 gate), а при
+# приближении истинная h≥2.2 даёт abort — поведение совпадает с прежним.
+_GEOM_ABORT_BORDERLINE_FACTOR = 0.73   # ≈ 2.2м при max_climb_height=3.0
 # Радиус (м) поиска semantic obs рядом с геом-точкой для class-veto. Если в этом
 # радиусе есть объект класса с allow_vertical_avoidance=false (person, default) —
 # climb запрещён. Прикрывает случай когда person не попал в конус person_veto
@@ -132,6 +139,19 @@ _GEOM_CLASS_VETO_RADIUS = 3.0
 # в которые class_veto/_person_ahead не срабатывали → triggered climb рядом с person.
 # Кэшируем person 2с после последнего detection.
 _PERSON_DETECTION_TTL   = 2.0
+# Min-hits фильтр для активации person в семантике. YOLO даёт false-positive
+# person на 1-2 кадрах (часть пикапа / столб / тень) → 1-кадровый фантом
+# попадал в _person_tracks → class_veto блокировал climb 2с (TTL) → drone не
+# успевал поднять нос над car, врезался. Person попадает в _semantic_obs
+# только если виден ≥_PERSON_MIN_HITS кадров за окно ≤_PERSON_HIT_WINDOW.
+# При 30Hz YOLO 2/15 кадров = реальный person ловится, шум-jitter в 1 кадре
+# отсекается. Подтверждённые person пишутся в _person_tracks для TTL-удержания.
+_PERSON_MIN_HITS        = 2
+_PERSON_HIT_WINDOW      = 0.5
+# Радиус (м) spatial-match для трекинга pending person'ов между кадрами.
+# Person движется ~1м/с, при 30Hz YOLO смещение между кадрами <0.05м.
+# 1.0м запас для YOLO-jitter позиции.
+_PERSON_PENDING_RADIUS  = 1.0
 # Макс. скорость снижения (м/с) — clamp v_up снизу. Плавный спуск после release,
 # дрон не «ныряет» резко при возврате к flight_altitude или при опускании climb_z.
 # Подъём не ограничиваем — безопаснее всегда уходить вверх максимально быстро.
@@ -236,6 +256,11 @@ class LocalPlanner(Node):
         # на 0.3м от person). Persisted persons обратно вкладываются в _semantic_obs
         # если в текущем фрейме их нет.
         self._person_tracks:     list              = []
+        # Pending person detections до подтверждения min-hits фильтром.
+        # Список dict'ов {'x','y','first_t','last_t','hits','obs'}. Spatial-track
+        # между кадрами в радиусе _PERSON_PENDING_RADIUS. Person попадает в
+        # _person_tracks/_semantic_obs только когда hits ≥ _PERSON_MIN_HITS.
+        self._person_pending:    list              = []
         # Класс ближайшего "медленного" препятствия в прошлый тик — для логирования
         # только при изменениях ("был person → нет person").
         self._last_slow_class:   str | None        = None
@@ -376,14 +401,56 @@ class LocalPlanner(Node):
                                                    default_rule.get('max_object_height', 5.0))),
             })
 
-        # Person persistence: YOLO пропускает отдельные фреймы → person класса
-        # появлялись «дыры» в _semantic_obs (100-500мс), в которые triggered
-        # geom climb на 0.3м от person. Кэшируем person 2с (TTL), обратно
-        # вкладываем в _semantic_obs если в текущем фрейме person отсутствует.
+        # Person filter (двухступенчатый):
+        # 1. Min-hits: 1-кадровые YOLO false-positive (часть пикапа/столб/тень
+        #    классифицированные как person) попадали в _person_tracks → class_veto
+        #    блокировал climb 2с (TTL) → drone врезался (лог 2026-05-22 21:43:
+        #    person@2.7→2.1→1.9м, исчез когда drone был в 0.2м от пикапа).
+        #    Person в _semantic_obs только если виден ≥_PERSON_MIN_HITS кадров.
+        # 2. TTL: YOLO пропускает отдельные кадры → подтверждённый person держится
+        #    _PERSON_DETECTION_TTL после последнего detection.
         now = time.monotonic()
+        # Stage 1: pending → confirmed.
+        non_person_obs = [o for o in new_obs if o.get('class_id') != 'person']
+        confirmed_persons: list = []
         for o in new_obs:
-            if o.get('class_id') == 'person':
-                self._person_tracks.append((now, o))
+            if o.get('class_id') != 'person':
+                continue
+            # Spatial-match с существующим pending в радиусе _PERSON_PENDING_RADIUS.
+            matched = None
+            for p in self._person_pending:
+                if math.hypot(o['x'] - p['x'], o['y'] - p['y']) <= _PERSON_PENDING_RADIUS:
+                    matched = p
+                    break
+            if matched is None:
+                self._person_pending.append({
+                    'x': o['x'], 'y': o['y'],
+                    'first_t': now, 'last_t': now, 'hits': 1, 'obs': o,
+                })
+            else:
+                if now - matched['last_t'] > _PERSON_HIT_WINDOW:
+                    # Stale pending — reset как новый детект.
+                    matched['first_t'] = now
+                    matched['hits'] = 1
+                else:
+                    matched['hits'] += 1
+                matched['last_t'] = now
+                matched['x'] = o['x']
+                matched['y'] = o['y']
+                matched['obs'] = o
+                if matched['hits'] >= _PERSON_MIN_HITS:
+                    confirmed_persons.append(o)
+        # Очистка pending старше HIT_WINDOW (не подтвердились вовремя).
+        self._person_pending = [
+            p for p in self._person_pending
+            if now - p['last_t'] <= _PERSON_HIT_WINDOW
+        ]
+
+        new_obs = non_person_obs + confirmed_persons
+
+        # Stage 2: TTL для подтверждённых.
+        for o in confirmed_persons:
+            self._person_tracks.append((now, o))
         self._person_tracks = [
             (t, o) for (t, o) in self._person_tracks
             if now - t < _PERSON_DETECTION_TTL
@@ -1211,21 +1278,28 @@ class LocalPlanner(Node):
             # h>=0.8*max_climb_height — abort climb срочно, не пытаемся
             # перелететь стену. Без проверки drone врезался бы в неё.
             max_climb_h = float(self.get_parameter('geom_max_climb_height').value)
-            wall_borderline = _GEOM_BORDERLINE_FACTOR * max_climb_h
+            # Гистерезис: trigger gate=1.8 (см. _GEOM_BORDERLINE_FACTOR), abort=2.2.
+            # Шумовая зона depth 1.8-2.2м на машинах h=1.8м больше не дёргает state.
+            wall_borderline = _GEOM_ABORT_BORDERLINE_FACTOR * max_climb_h
             wall_ahead = (geom_obs_height is not None
                           and geom_obs_height >= wall_borderline)
+            # При EMERGENCY abort anchor сбрасываем на goal_angle: stale climb anchor
+            # (= LOS поверх препятствия в момент trigger) разворачивал дрон «через
+            # машину» при descent, выглядело как поворот в обратную сторону движения.
             if forbidden is not None:
                 self.get_logger().warn(
                     f'EMERGENCY climb abort: {forbidden} впереди — '
                     f'прекращаю climb, спуск к {tz:.1f}м'
                 )
                 self._reset_climb()
+                self._descent_anchor_yaw = goal_angle
             elif wall_ahead:
                 self.get_logger().warn(
                     f'EMERGENCY climb abort: впереди h={geom_obs_height:.2f}м '
                     f'≥ {wall_borderline:.2f}м (стена/высокое) — спуск к {tz:.1f}м'
                 )
                 self._reset_climb()
+                self._descent_anchor_yaw = goal_angle
             # Активный geometric climb — позиция препятствия и yaw ЗАМОРОЖЕНЫ.
             # Новые геом-триггеры только подтверждают, что climb ещё актуален
             # (no_candidate_ticks=0); НЕ обновляют obj_xy/yaw — иначе at момент
@@ -1397,6 +1471,11 @@ class LocalPlanner(Node):
             # гарантированно правильное). Не обновляем — иначе goal_angle
             # 180°-флипается когда drone проскочил current_target → drone
             # разворачивается → петля. Anchor=None — fallback на goal_angle.
+            # v23 пробовал pub_yaw=yaw_smoothed (синхрон с velocity) — давало
+            # «петли» nose: VFH в descent_hold выбирает обходные сектора
+            # ±40-70° когда препятствие близко, и nose мотает вслед velocity
+            # (лог 2026-05-22 21:37: yaw_sm -11°→-69°→16°→-42°→59°→72° за 5с).
+            # Frozen anchor визуально странный (полёт «боком»), но без петель.
             pub_yaw = (self._descent_anchor_yaw
                        if self._descent_anchor_yaw is not None
                        else goal_angle)

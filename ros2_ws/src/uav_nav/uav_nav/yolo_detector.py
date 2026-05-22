@@ -100,6 +100,13 @@ def main(args=None):
 
     node.declare_parameter('model_path', 'yolov8n.pt')
     node.declare_parameter('confidence_threshold', 0.4)
+    # Раздельный порог для person: yolov8n на низком разрешении классифицирует
+    # вертикальные элементы машин (стекло/дверь/зеркало) как person с conf ~0.4-0.5
+    # → false-positive person в radius vеtо первой машины блокировал climb до
+    # удара (лог 2026-05-22 21:43: car_main at (10,0), real person_1 at (18,0),
+    # но YOLO выдал person@2.1м когда drone был at (8.0, 0.4) — это false).
+    # 0.55 отсечёт большинство false-positive, оставив реальных людей.
+    node.declare_parameter('person_confidence_threshold', 0.55)
 
     model_path = node.get_parameter('model_path').value
     node.get_logger().info(f'Загружаю YOLO модель: {model_path}')
@@ -116,6 +123,7 @@ def main(args=None):
 
     def image_callback(msg):
         conf_thresh = float(node.get_parameter('confidence_threshold').value)
+        person_conf_thresh = float(node.get_parameter('person_confidence_threshold').value)
 
         # --- Декодирование и конвертация каналов ---
         arr = imgmsg_to_numpy(msg)
@@ -143,6 +151,10 @@ def main(args=None):
             cls_all  = boxes.cls.cpu().numpy().astype(int)  # (N,)
 
             for i in range(len(boxes)):
+                # Per-class confidence фильтр. yolov8n путает car/truck части
+                # с person на низких conf → отдельный порог для class_id=0 (person).
+                if int(cls_all[i]) == 0 and float(conf_all[i]) < person_conf_thresh:
+                    continue
                 x1, y1, x2, y2 = float(xyxy_all[i, 0]), float(xyxy_all[i, 1]), \
                                   float(xyxy_all[i, 2]), float(xyxy_all[i, 3])
 
