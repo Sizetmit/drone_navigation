@@ -66,16 +66,11 @@ _FALLBACK_RULES: dict = {
 # safety margin (м) над max_object_height — финальная Z цель = max_height + margin.
 # 1.0м даёт запас от шумов высоты, обтекания и неточности 3D детекций.
 _VERT_SAFETY_MARGIN     = 1.0
-# конус впереди (рад), в котором препятствие считается "на пути". 30° = ±π/6.
+# конус впереди (рад), для person_ahead / forbidden_class_ahead. 30° = ±π/6.
 _VERT_CONE_HALF         = math.pi / 6.0
-# полуширина коридора (м) вокруг прямой drone→target — дополнительный триггер
-# 3D AVOID для объектов, выпавших из конуса из-за бокового смещения дрона
-# (например после обхода person дрон сместился по Y и pickup оказался "сбоку"
-# но всё ещё на пути). 2.5м покрывает типичный дрейф global_planner.
-_VERT_CORRIDOR_HALF     = 2.5
-# fallback-таймаут деактивации climb-режима. Основное условие выхода — пересечение
-# дрона за запомненным объектом по XY (см. _control_loop). Этот таймер срабатывает
-# только если объект пропал из памяти / детектора и пересечение так и не зафиксировано:
+# fallback-таймаут деактивации climb-режима. Основное условие выхода — release
+# (along-проекция за obj_at_trigger). Этот таймер срабатывает только если depth
+# перестал видеть препятствие, а release так и не зафиксировался:
 # 50 тиков при 10Hz = 5с — достаточно чтобы пересечь pickup на cruise=2 м/с,
 # но не настолько, чтобы залипнуть навсегда.
 _VERT_HOLD_TICKS        = 50
@@ -264,10 +259,9 @@ class LocalPlanner(Node):
         self._cam_fy:            float | None      = None
         self._cam_cx:            float | None      = None
         self._cam_cy:            float | None      = None
-        # Источник активного climb: 'semantic' (YOLO-кандидат) или 'geometric'
-        # (depth-оценка высоты). Влияет на yaw во время подъёма — geometric
-        # держит курс на look-ahead точку A*-пути (срезаем поверх обходных
-        # waypoints), semantic оставляет VFH-выбор как раньше (88/90 миссий).
+        # Источник climb — всегда 'geometric' (semantic ветка удалена в v22,
+        # YOLO больше не триггерит climb, только person veto/slow). Поле
+        # оставлено для diagnostics в логе.
         self._climb_source:      str | None        = None
         # Yaw_smoothed в момент активации geometric climb. Замораживается —
         # release-check считает along-проекцию (drone - obj_at_trigger)·yaw_at_trigger.
@@ -279,20 +273,17 @@ class LocalPlanner(Node):
         # (atan2 от маленького вектора крутится скачками). Фиксированный угол
         # → стабильный курс весь climb. Пересчитывается на handoff.
         self._climb_pub_yaw: float | None = None
-        # Флаг: drone в процессе спуска после release/abort geom или semantic
-        # climb. Пока True — pub_yaw = _descent_anchor_yaw (anchor с 90° gate),
+        # Флаг: drone в процессе спуска после release/abort geom climb.
+        # Пока True — pub_yaw = _descent_anchor_yaw (frozen LOS anchor),
         # а не yaw_smoothed от VFH (тот у края препятствия дёргает курс ±70°,
         # иногда выбирает backward sector — drone летит назад → петля у пикапа).
         # Сбрасывается когда _descent_hold_ticks_remaining=0 И pz<=tz+tol.
         self._in_descent_hold:           bool      = False
         self._descent_hold_ticks_remaining: int    = 0
-        # Anchor yaw для semantic climb и descent-hold. Устанавливается ОДИН РАЗ
-        # при активации climb (sem или geom) и держится frozen через весь
+        # Anchor yaw для descent-hold. Устанавливается ОДИН РАЗ при активации
+        # climb (= _climb_pub_yaw, LOS-direction) и держится frozen через весь
         # climb+descent. Не обновляется per-tick — иначе drone разворачивается
-        # при смене current_target. Для sem climb anchor = goal_angle на момент
-        # trigger (drone двигался forward к препятствию, направление гарантированно
-        # правильное). Для geom climb anchor = _climb_pub_yaw (LOS-direction).
-        # Очищается при выходе из descent-hold (cruise).
+        # при смене current_target. Очищается при выходе из descent-hold.
         self._descent_anchor_yaw: float | None = None
         # Кеш waypoints A*-пути в ENU (map-frame) для look-ahead при geom climb.
         # Заполняется в _global_path_cb. Список (x, y, z); сбрасывается на новый Path.
@@ -496,58 +487,6 @@ class LocalPlanner(Node):
         self._mission_state = new_state
 
     # ── 3D обход (вертикальный пролёт над низкими объектами) ──────────────────
-
-    def _find_fly_over_candidate(
-        self,
-        px: float, py: float,
-        tx: float, ty: float,
-    ) -> 'dict | None':
-        """Поиск кандидата на пролёт сверху среди свежих детекций.
-
-        Препятствие — кандидат если allow_vertical=True, дистанция в XY
-        ≤ trigger_distance и выполнено ОДНО из:
-          A. конус ±_VERT_CONE_HALF от направления "к цели" (прямо впереди);
-          B. коридор ±_VERT_CORRIDOR_HALF вокруг прямой drone→target и объект
-             впереди (along-проекция > 0) — покрывает случаи, когда дрон
-             сместился вбок относительно прямой на цель, и объект оказался
-             "сбоку" в углах, но всё ещё на пути.
-
-        Из всех кандидатов выбираем тот, что требует наибольшую целевую высоту
-        (target_z = max_height + safety_margin) — чтобы перелететь сразу всех.
-        Возвращает {'x','y','target_z','class_id'} или None.
-        """
-        goal_angle = math.atan2(ty - py, tx - px)
-        path_dx = tx - px
-        path_dy = ty - py
-        path_len = math.hypot(path_dx, path_dy)
-        best: dict | None = None
-        for o in self._semantic_obs:
-            if not o.get('allow_vertical', False):
-                continue
-            dx = o['x'] - px
-            dy = o['y'] - py
-            dist = math.hypot(dx, dy)
-            if dist < 1e-3 or dist > o['trigger_distance']:
-                continue
-            ang = math.atan2(dy, dx)
-            diff = (ang - goal_angle + math.pi) % (2.0 * math.pi) - math.pi
-            in_cone = abs(diff) <= _VERT_CONE_HALF
-            in_corridor = False
-            if path_len > 1e-3:
-                along = (dx * path_dx + dy * path_dy) / path_len
-                perp  = abs(dx * path_dy - dy * path_dx) / path_len
-                in_corridor = (along > 0.0) and (perp <= _VERT_CORRIDOR_HALF)
-            if not (in_cone or in_corridor):
-                continue
-            target_z = float(o['max_height']) + _VERT_SAFETY_MARGIN
-            if best is None or target_z > best['target_z']:
-                best = {
-                    'x':         o['x'],
-                    'y':         o['y'],
-                    'target_z':  target_z,
-                    'class_id':  o['class_id'],
-                }
-        return best
 
     def _reset_climb(self) -> None:
         # Активируем descent-hold: pub_yaw держится на FROZEN anchor пока
@@ -1149,13 +1088,10 @@ class LocalPlanner(Node):
         v_east  = speed * math.cos(yaw_smoothed)
         v_north = speed * math.sin(yaw_smoothed)
 
-        # ── 3D обход: проверка на fly-over кандидата ─────────────────────────
-        # Кандидат = низкое препятствие с allow_vertical=True в конусе ±30°
-        # от направления на цель, в пределах trigger_distance.
-        candidate = self._find_fly_over_candidate(px, py, tx, ty)
-
-        # Семантический запрет вертикального обхода: над person никогда не
-        # перелетаем, даже если depth говорит «низкий объект» (это и есть person).
+        # ── Семантический слой (только person): запрет vertical и slow ──────
+        # YOLO больше НЕ используется для climb-триггера: vertical обход
+        # полностью отдан геометрии (depth по SLAM). YOLO остаётся только
+        # для person — _person_ahead/_forbidden_class_ahead/speed_factor.
         goal_angle  = math.atan2(ty - py, tx - px)
         person_veto = self._person_ahead(px, py, goal_angle)
 
@@ -1178,8 +1114,7 @@ class LocalPlanner(Node):
             # близкой машине VFH дёргает yaw_smoothed на ±70°, depth ищет
             # препятствие вбок и не видит следующую машину впереди → handoff
             # не срабатывает → drone опускается между машинами.
-            if (self._in_climb and self._climb_source == 'geometric'
-                    and self._climb_pub_yaw is not None):
+            if self._in_climb and self._climb_pub_yaw is not None:
                 lookup_yaw = self._climb_pub_yaw
             else:
                 lookup_yaw = yaw_smoothed
@@ -1263,42 +1198,7 @@ class LocalPlanner(Node):
                 f'on_path={on_path}, person_veto={person_veto}, climb_z={geom_climb_z}'
             )
 
-        # Crossed-check ТОЛЬКО для semantic climb (простая dot-проекция на goal,
-        # работает на YOLO-bbox центре). Geometric использует _climb_should_release
-        # с зафиксированным yaw_at_trigger — см. блок ниже.
-        crossed = False
-        height_reached = (self._climb_z is not None
-                          and pz >= self._climb_z - _VERT_HEIGHT_TOLERANCE)
-        if (self._in_climb and self._climb_source == 'semantic'
-                and height_reached
-                and self._climb_obj_x is not None
-                and self._climb_obj_y is not None):
-            ox = self._climb_obj_x
-            oy = self._climb_obj_y
-            crossed = ((px - ox) * (tx - ox) + (py - oy) * (ty - oy)) > 0.0
-
-        if candidate is not None:
-            # Семантический trigger/refresh — без изменений (88/90 миссий).
-            if not self._in_climb:
-                self.get_logger().info(
-                    f'3D AVOID (sem): {candidate["class_id"]} впереди '
-                    f'(obj=({candidate["x"]:.1f},{candidate["y"]:.1f})) → '
-                    f'подъём с {pz:.1f}м до {candidate["target_z"]:.1f}м'
-                )
-                self._in_climb     = True
-                self._climb_source = 'semantic'
-                # Зафиксировать anchor для facing direction на весь climb+descent.
-                # goal_angle в момент trigger — drone двигался forward к препятствию,
-                # current_target впереди, направление правильное. Не обновляем
-                # дальше — иначе drone крутится при смене current_target.
-                self._descent_anchor_yaw = goal_angle
-            self._climb_z            = candidate['target_z']
-            self._climb_class        = candidate['class_id']
-            self._climb_obj_x        = candidate['x']
-            self._climb_obj_y        = candidate['y']
-            self._no_candidate_ticks = 0
-
-        elif self._in_climb and self._climb_source == 'geometric':
+        if self._in_climb:
             # PER-TICK SAFETY (a): класс с allow_vertical=false появился в кадре
             # впереди (person сбоку, default-класс, неклассифицированный объект)
             # → немедленный abort climb. Без этой проверки fallback-таймаут
@@ -1388,69 +1288,46 @@ class LocalPlanner(Node):
                 self._reset_climb()
 
         elif geom_climb_z is not None:
-            # Свежая активация geometric climb (не в climb или в semantic climb).
-            if not self._in_climb:
+            # Свежая активация geometric climb.
+            self.get_logger().info(
+                f'3D AVOID (geom): h={geom_obs_height:.2f}м dist={geom_obs_dist:.2f}м '
+                f'obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) → '
+                f'подъём с {pz:.1f}м до {geom_climb_z:.2f}м'
+            )
+            self._in_climb              = True
+            self._climb_source          = 'geometric'
+            self._climb_class           = 'geom'
+            self._climb_obj_x           = geom_obs_x
+            self._climb_obj_y           = geom_obs_y
+            self._climb_z               = geom_climb_z
+            # Runtime LOS: пробуем найти самую дальнюю waypoint-точку,
+            # к которой нет препятствий выше нашей climb-высоты. Если LOS
+            # ничего не даёт (нет depth, нет waypoints, всё блокировано) —
+            # fallback на lookahead 12м, затем goal_angle.
+            target_pz = max(geom_climb_z, pz)
+            los = self._los_climb_target(px, py, target_pz,
+                                         depth_angles_arr, _LOS_MARGIN_IN_CLIMB)
+            if los is not None:
+                self._climb_pub_yaw, los_dist = los
                 self.get_logger().info(
-                    f'3D AVOID (geom): h={geom_obs_height:.2f}м dist={geom_obs_dist:.2f}м '
-                    f'obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) → '
-                    f'подъём с {pz:.1f}м до {geom_climb_z:.2f}м'
+                    f'  LOS: waypoint в {los_dist:.1f}м, yaw='
+                    f'{math.degrees(self._climb_pub_yaw):.0f}°'
                 )
-                self._in_climb              = True
-                self._climb_source          = 'geometric'
-                self._climb_class           = 'geom'
-                self._climb_obj_x           = geom_obs_x
-                self._climb_obj_y           = geom_obs_y
-                self._climb_z               = geom_climb_z
-                # Runtime LOS: пробуем найти самую дальнюю waypoint-точку,
-                # к которой нет препятствий выше нашей climb-высоты. Если LOS
-                # ничего не даёт (нет depth, нет waypoints, всё блокировано) —
-                # fallback на lookahead 12м, затем goal_angle.
-                target_pz = max(geom_climb_z, pz)
-                los = self._los_climb_target(px, py, target_pz,
-                                             depth_angles_arr, _LOS_MARGIN_IN_CLIMB)
-                if los is not None:
-                    self._climb_pub_yaw, los_dist = los
-                    self.get_logger().info(
-                        f'  LOS: waypoint в {los_dist:.1f}м, yaw='
-                        f'{math.degrees(self._climb_pub_yaw):.0f}°'
+            else:
+                la_freeze = self._lookahead_target(px, py)
+                if la_freeze is not None:
+                    self._climb_pub_yaw = math.atan2(
+                        la_freeze[1] - py, la_freeze[0] - px
                     )
                 else:
-                    la_freeze = self._lookahead_target(px, py)
-                    if la_freeze is not None:
-                        self._climb_pub_yaw = math.atan2(
-                            la_freeze[1] - py, la_freeze[0] - px
-                        )
-                    else:
-                        self._climb_pub_yaw = goal_angle
-                # release-check yaw синхронизирован с pub_yaw — along-проекция
-                # считается вдоль курса полёта, не VFH yaw_smoothed.
-                self._climb_yaw_at_trigger  = self._climb_pub_yaw
-                # Зафиксировать anchor для facing direction в последующем descent.
-                # Берём _climb_pub_yaw (LOS-направление полёта в момент trigger).
-                self._descent_anchor_yaw    = self._climb_pub_yaw
-            else:
-                # Уже в semantic climb, геометрия видит препятствие выше —
-                # подстрахуемся, поднимем climb_z. obj_xy/source не трогаем.
-                if geom_climb_z > (self._climb_z or 0.0):
-                    self._climb_z = geom_climb_z
-            self._no_candidate_ticks = 0
-
-        elif self._in_climb:
-            # Semantic climb, нет свежего candidate — существующий crossed/timeout.
-            if crossed:
-                self.get_logger().info(
-                    f'3D AVOID (sem): {self._climb_class} пересечён по XY → '
-                    f'возврат к высоте {tz:.1f}м'
-                )
-                self._reset_climb()
-            else:
-                self._no_candidate_ticks += 1
-                if self._no_candidate_ticks >= _VERT_HOLD_TICKS:
-                    self.get_logger().info(
-                        f'3D AVOID (sem): fallback-timeout {_VERT_HOLD_TICKS}т '
-                        f'без пересечения, отпускаю climb'
-                    )
-                    self._reset_climb()
+                    self._climb_pub_yaw = goal_angle
+            # release-check yaw синхронизирован с pub_yaw — along-проекция
+            # считается вдоль курса полёта, не VFH yaw_smoothed.
+            self._climb_yaw_at_trigger  = self._climb_pub_yaw
+            # Зафиксировать anchor для facing direction в последующем descent.
+            # Берём _climb_pub_yaw (LOS-направление полёта в момент trigger).
+            self._descent_anchor_yaw    = self._climb_pub_yaw
+            self._no_candidate_ticks    = 0
 
         # Целевая Z: либо штатная (waypoint.z), либо climb_z с защитой от спуска.
         # Пока активен climb — не опускаемся ниже climb_z даже если drone уже выше.
@@ -1478,10 +1355,17 @@ class LocalPlanner(Node):
                 min_obs = float('nan')
                 target_obs = float('nan')
             mode_str = 'AVOID' if near_obstacle else 'CRUISE'
+            climb_pub_str = (f'{math.degrees(self._climb_pub_yaw):.0f}'
+                             if self._climb_pub_yaw is not None else 'None')
+            anchor_str = (f'{math.degrees(self._descent_anchor_yaw):.0f}'
+                          if self._descent_anchor_yaw is not None else 'None')
             self.get_logger().info(
                 f'[VFH] mode={mode_str}, speed={speed:.2f}, '
                 f'min_obstacle={min_obs:.2f}m, target_dir_obstacle={target_obs:.2f}m, '
-                f'safe_dist={safe:.2f}m, dist_to_goal={dist_2d:.2f}m, blocked={blocked}'
+                f'safe_dist={safe:.2f}m, dist_to_goal={dist_2d:.2f}m, blocked={blocked}, '
+                f'yaw_sm={math.degrees(yaw_smoothed):.0f}°, climb_pub={climb_pub_str}°, '
+                f'anchor={anchor_str}°, hold={self._in_descent_hold}, '
+                f'in_climb={self._in_climb}'
             )
 
         # Геометрический climb: летим горизонтально по ЗАМОРОЖЕННОМУ yaw —
@@ -1489,8 +1373,6 @@ class LocalPlanner(Node):
         # константа весь climb: дрон НЕ крутится при подходе к look-ahead-точке
         # (atan2 от маленького вектора давал 360-эффект). Fallback на goal_angle
         # если в момент trigger не было /global_path.
-        # Семантический climb оставляем как раньше — там VFH-yaw отработал в
-        # 88/90 миссий (memory project_3d_avoid_lock_fix_2026-05-13).
         # Descent-hold активен пока таймер не истёк ИЛИ drone выше tz+tol.
         # Когда оба условия False — release: yaw возвращается к VFH, anchor
         # обнуляется.
@@ -1502,23 +1384,13 @@ class LocalPlanner(Node):
                 self._in_descent_hold = False
                 self._descent_anchor_yaw = None
 
-        if self._in_climb and self._climb_source == 'geometric':
+        if self._in_climb:
             if self._climb_pub_yaw is not None:
                 pub_yaw = self._climb_pub_yaw
             else:
                 pub_yaw = goal_angle
             pub_v_east  = speed * math.cos(pub_yaw)
             pub_v_north = speed * math.sin(pub_yaw)
-        elif self._in_climb:
-            # Semantic climb: лицо на FROZEN anchor (установлен в момент trigger
-            # в блоке semantic activation). Не обновляем — иначе drone крутится
-            # на каждом изменении goal_angle (current_target advance). Velocity
-            # от VFH — обход работает. Anchor=None — fallback на goal_angle.
-            pub_yaw = (self._descent_anchor_yaw
-                       if self._descent_anchor_yaw is not None
-                       else goal_angle)
-            pub_v_east  = v_east
-            pub_v_north = v_north
         elif self._in_descent_hold:
             # Спуск после release/abort climb: pub_yaw = FROZEN anchor из
             # момента активации climb (drone двигался forward — направление
