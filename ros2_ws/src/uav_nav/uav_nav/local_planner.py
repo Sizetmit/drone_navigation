@@ -142,11 +142,13 @@ _GEOM_PATH_CORRIDOR     = 1.5
 _GEOM_BORDERLINE_FACTOR = 0.6
 # Per-tick abort порог в активном climb. Раньше совпадал с trigger gate (0.6 = 1.8м)
 # → depth-шум в зоне 1.6-2.0м на типичной машине h=1.8м давал спам activate↔abort
-# (v22 лог: 6 циклов за 9с на одной зоне). Гистерезис: trigger при h<1.8м, abort
-# при h≥2.2м. Шумовая зона 1.8-2.2 не дёргает state. Стены 2.8м: depth
-# недооценивает их как 1.5-2.0м издали → trigger не проходит (1.8 gate), а при
-# приближении истинная h≥2.2 даёт abort — поведение совпадает с прежним.
-_GEOM_ABORT_BORDERLINE_FACTOR = 0.73   # ≈ 2.2м при max_climb_height=3.0
+# (v22 лог: 6 циклов за 9с на одной зоне). v29: 0.73→0.9 (2.2→2.7м). Pickup-кабина
+# (Gazebo real h≈1.8-2.0м) в depth с pitch-comp всё ещё показывается 2.1-2.3м
+# (perspective + SLAM noise + back-side pickup кабины) → ложный abort на 2.2м
+# в active climb → drone плюхался на pickup-крышу (лог 2026-05-23 22:56 t=992.10:
+# abort h=2.21, climb_z=3.12). 2.7м gate отсекает только реальные стены ангара
+# (≥3м), pickup-кабину пропускает.
+_GEOM_ABORT_BORDERLINE_FACTOR = 0.9    # ≈ 2.7м при max_climb_height=3.0
 # Радиус (м) поиска semantic obs рядом с геом-точкой для class-veto. Если в этом
 # радиусе есть объект класса с allow_vertical_avoidance=false (person, default) —
 # climb запрещён. Прикрывает случай когда person не попал в конус person_veto
@@ -263,7 +265,25 @@ class LocalPlanner(Node):
         self.declare_parameter('geom_safety_margin',     _VERT_SAFETY_MARGIN)
         # DESCENDING фаза (v26). Управляемое снижение к cruise_z, НЕ VFH горизонтально.
         # Полный VFH возвращается только после достижения cruise_z+descend_done_eps.
-        self.declare_parameter('descend_horizontal_speed', 1.4)   # м/с forward по anchor (~0.7×cruise)
+        # 1.4→0.5 (v29): drone в DESCENDING летел forward с 1.4м/с + vz=0.6 →
+        # 1.4м horizontal за 1с, опускался на car-top пройденного объекта (лог
+        # 2026-05-23 23:05: ticks=5..10 pz 2.25→1.93, depth_h=None — drone не
+        # видит car сверху, depth FOV не покрывает 30°+ ниже horizontal). С 0.5
+        # drone опускается почти на месте, успевает достичь cruise_z до того
+        # как пересечь next car-top.
+        self.declare_parameter('descend_horizontal_speed', 0.5)   # м/с forward по anchor
+        # CLIMBING horizontal speed cap. Quad для cruise 2м/с pitch'ит -10..-15°
+        # → thrust vector tilts → vertical thrust падает → drone проваливается
+        # во время climb на 0.3-0.5м, потом снова лезет. Видимые колебания pz
+        # (лог 2026-05-23 23:23 t=714-720: pz 1.63→2.09→1.68→2.08→1.94 — drone
+        # «дёргается»). 1.0м/с горизонтального оставляет тягу на vertical 1.0м/с.
+        self.declare_parameter('climb_horizontal_speed_max', 1.0)
+        # Yaw rate slew limit (°/с) — ограничение скорости изменения pub_yaw
+        # между тиками. Без неё drone после waypoint switch разворачивается
+        # 150-200°/с, PX4 quad motor speed differential снижает общий thrust
+        # на 5-8% → drone проваливается на 0.2-0.4м во время climb. 60°/с
+        # = поворот 180° за 3с с малым thrust impact (~1-2%).
+        self.declare_parameter('yaw_rate_max_deg', 60.0)
         self.declare_parameter('descend_vz',               0.6)   # м/с вниз (положительный)
         self.declare_parameter('descend_done_eps',         0.3)   # м — переход в NONE при pz≤tz+eps
         self.declare_parameter('descend_max_ticks',         60)   # safety fallback (6с при 10Hz)
@@ -292,6 +312,9 @@ class LocalPlanner(Node):
         self._px4_pitch:  float | None = None   # NED pitch (рад). Для diag-лога:
         # проверить гипотезу что _estimate_sector_obstacle завышает world_z
         # при forward flight (drone tilt -5..-10° → camera-frame Y_cam смещён).
+        # Diag поворотов: храним предыдущие pub_yaw / real yaw для tick-to-tick delta.
+        self._prev_pub_yaw_diag:  float | None = None
+        self._prev_real_yaw_diag: float | None = None
 
         # Семантические препятствия от /semantic_obstacles. Каждый элемент:
         #   {'x','y','z','class_id','inflation','speed_factor','trigger_distance'}
@@ -1066,11 +1089,18 @@ class LocalPlanner(Node):
         self._pub_mode.publish(mode)
 
         sp = TrajectorySetpoint()
-        sp.position  = [float('nan'), float('nan'), float('nan')]
-        sp.velocity  = [float(v_north), float(v_east), float(v_down)]
+        sp.position     = [float('nan'), float('nan'), float('nan')]
+        sp.velocity     = [float(v_north), float(v_east), float(v_down)]
+        # acceleration и yawspeed: NaN явно, иначе ROS2 msg defaults = 0.0,
+        # PX4 интерпретирует как "держи zero accel/yawrate" → игнорирует
+        # velocity и yaw setpoints. Лог 2026-05-23 22:30 [ROTATE-DIAG]: drone
+        # летал «крабом» (pub_yaw=-150°, real_yaw=-21°, Δ=129°), nose drift'ил
+        # независимо от наших команд. Это и есть «дрон крутится во время climb».
+        sp.acceleration = [float('nan'), float('nan'), float('nan')]
+        sp.yawspeed     = float('nan')
         # ENU yaw (atan2 от East, CCW) → NED yaw (от North, CW): yaw_ned = π/2 − yaw_enu
-        sp.yaw       = float(math.pi / 2.0 - yaw_enu)
-        sp.timestamp = int(Clock().now().nanoseconds / 1000)
+        sp.yaw          = float(math.pi / 2.0 - yaw_enu)
+        sp.timestamp    = int(Clock().now().nanoseconds / 1000)
         self._pub_setpoint.publish(sp)
 
     # ── Главный цикл ──────────────────────────────────────────────────────────
@@ -1114,7 +1144,18 @@ class LocalPlanner(Node):
         precise_radius = max(0.3, goal_radius * 0.4)
         z_tolerance    = max(0.3, goal_radius / 2.0)
 
-        if dist_2d < precise_radius and abs(dz_to_goal) < z_tolerance:
+        # CLIMBING/DESCENDING bypass: precise-goal и goal_radius ветки ниже
+        # **return**'ят setpoint к waypoint.z=cruise=1.5 → drone в active climb
+        # на 2.5м получал v_up=-1.0м/с (вниз) → проваливался прямо на car
+        # (лог 2026-05-23 23:42 t=879.43→881.64: pz=2.28→1.64 при v=(0,0) и
+        # phase=CLIMBING). Climb-логика управляет drone полностью, waypoint
+        # passes продолжают только если drone в NONE.
+        if (self._climb_phase != ClimbPhase.NONE
+                and dist_2d < goal_radius):
+            # пропускаем precise_radius/goal_radius блоки, идём в полный
+            # control_loop с CLIMBING/DESCENDING управлением.
+            pass
+        elif dist_2d < precise_radius and abs(dz_to_goal) < z_tolerance:
             # Полностью достигли цели (XY и Z) — full stop
             if not self._target_acked:
                 self._target_acked = True
@@ -1125,11 +1166,13 @@ class LocalPlanner(Node):
             self._pub_velocity(0.0, 0.0, 0.0, yaw)
             return
 
-        if dist_2d < goal_radius:
+        if dist_2d < goal_radius and self._climb_phase == ClimbPhase.NONE:
             # Точное наведение в финальную точку: летим прямо к цели, скорость
             # пропорциональна оставшейся дистанции (плавная остановка).
             # VFH здесь не используем — близко к waypoint препятствий быть не
             # должно, иначе global_planner провёл бы путь иначе.
+            # Bypass в CLIMBING/DESCENDING (см. фикс выше): climb-логика должна
+            # завершить climb-цикл прежде чем спускаться к waypoint.z=cruise.
             avoid_speed = float(self.get_parameter('avoid_speed').value)
             target_speed = max(0.2, min(avoid_speed, dist_2d * 1.5))
             if dist_2d > 1e-3:
@@ -1448,7 +1491,10 @@ class LocalPlanner(Node):
             elif wall_ahead:
                 self.get_logger().warn(
                     f'EMERGENCY climb abort: впереди h={geom_obs_height:.2f}м '
-                    f'≥ {wall_borderline:.2f}м (стена/высокое) — спуск к {tz:.1f}м'
+                    f'≥ {wall_borderline:.2f}м (стена/высокое) — спуск к {tz:.1f}м '
+                    f'[ctx: pz={pz:.2f} climb_z={self._climb_z} '
+                    f'dist={geom_obs_dist:.2f} obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) '
+                    f'pitch={(math.degrees(self._px4_pitch) if self._px4_pitch is not None else 0.0):.1f}°]'
                 )
                 self._aborted_climb_z = self._climb_z
                 self._transition_to_descending('emergency_abort_wall')
@@ -1661,18 +1707,80 @@ class LocalPlanner(Node):
                 f'anchor={anchor_str}°, phase={self._climb_phase.name}'
             )
 
-        # DESCENDING управление + переход в NONE.
-        # Условия выхода (любое):
+        # DESCENDING управление: re-trigger CLIMBING ИЛИ переход в NONE.
+        # v28: re-trigger из DESCENDING — если depth снова видит obstacle, drone
+        # вместо завершения спуска ВОЗВРАЩАЕТСЯ в CLIMBING с тем же anchor.
+        # Решает "недооценку длины" / chain-of-climbs.
+        #
+        # ВАЖНО: re-trigger gates МЯГЧЕ свежего trigger (geom_climb_z):
+        # - НЕ требуем required_z > pz + MIN_DELTA (drone уже высоко, нет смысла
+        #   проверять "нужен ли подъём" — нужно НЕ спускаться).
+        # - НЕ требуем h > tz (low_obstacle gate отключён): car h=1.4-1.5 при
+        #   pz=2.5 → стандартный gate skip → drone опускается → удар. В re-trigger
+        #   достаточно h ≥ 1.0м чтобы избежать спуска на car-top.
+        # - class_veto проверяем через _forbidden_class_ahead напрямую.
+        # - cooldown после EMERGENCY abort всё ещё блокирует.
+        #
+        # Условия выхода в NONE (если re-trigger не сработал):
         #   1. pz <= tz + descend_done_eps (drone опустился на cruise_z).
         #   2. _descending_ticks >= descend_max_ticks (safety fallback ~6с).
         if self._climb_phase == ClimbPhase.DESCENDING:
             self._descending_ticks += 1
-            descend_done_eps = float(self.get_parameter('descend_done_eps').value)
-            max_ticks = int(self.get_parameter('descend_max_ticks').value)
-            if pz <= tz + descend_done_eps:
-                self._finalize_descend('height_reached')
-            elif self._descending_ticks >= max_ticks:
-                self._finalize_descend('timeout')
+            re_trig_h_min = 1.0
+            re_trig_d = float(self.get_parameter('geom_climb_trigger_d').value)
+            re_trig_margin = float(self.get_parameter('geom_safety_margin').value)
+            # NB: pub_yaw в DESCENDING-фазе устанавливается ниже на anchor,
+            # поэтому здесь напрямую проверяем по anchor (pub_yaw ещё не определён).
+            forbid_re = (self._forbidden_class_ahead(px, py, self._descent_anchor_yaw)
+                         if self._descent_anchor_yaw is not None else 'no-anchor')
+            re_trigger_ready = (
+                geom_obs_height is not None
+                and geom_obs_dist is not None
+                and on_path
+                and geom_obs_height >= re_trig_h_min
+                and geom_obs_dist < re_trig_d
+                and forbid_re is None
+                and time.monotonic() >= self._abort_cooldown_until
+                and self._descent_anchor_yaw is not None
+            )
+            if re_trigger_ready:
+                new_climb_z = max(geom_obs_height + re_trig_margin,
+                                  self._climb_z if self._climb_z is not None else pz,
+                                  pz)
+                if self._aborted_climb_z is not None:
+                    new_climb_z = min(new_climb_z, self._aborted_climb_z)
+                self.get_logger().info(
+                    f'DESCENDING→CLIMBING re-trigger: h={geom_obs_height:.2f}м '
+                    f'dist={geom_obs_dist:.2f}м obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) '
+                    f'pz={pz:.2f} → climb_z={new_climb_z:.2f}, anchor сохранён'
+                )
+                self._climb_phase           = ClimbPhase.CLIMBING
+                self._climb_z               = new_climb_z
+                self._climb_obj_x           = geom_obs_x
+                self._climb_obj_y           = geom_obs_y
+                self._climb_pub_yaw         = self._descent_anchor_yaw
+                self._climb_yaw_at_trigger  = self._climb_pub_yaw
+                self._climb_source          = 'geometric'
+                self._climb_class           = 'geom'
+                self._no_candidate_ticks    = 0
+                self._descending_ticks      = 0
+                self._descend_reason        = ''
+            else:
+                descend_done_eps = float(self.get_parameter('descend_done_eps').value)
+                max_ticks = int(self.get_parameter('descend_max_ticks').value)
+                # DESCENDING-TRACE каждые 5 тиков: pz, depth, есть ли впереди obstacle.
+                if self._descending_ticks % 5 == 0:
+                    gh = (f'{geom_obs_height:.2f}' if geom_obs_height is not None else 'None')
+                    gd = (f'{geom_obs_dist:.2f}' if geom_obs_dist is not None else 'None')
+                    self.get_logger().info(
+                        f'[DESCEND-TRACE] ticks={self._descending_ticks} pz={pz:.2f} '
+                        f'tz={tz:.2f} reason={self._descend_reason} '
+                        f'depth_h={gh} depth_d={gd} re_trig_ready={re_trigger_ready}'
+                    )
+                if pz <= tz + descend_done_eps:
+                    self._finalize_descend('height_reached')
+                elif self._descending_ticks >= max_ticks:
+                    self._finalize_descend('timeout')
 
         if self._climb_phase == ClimbPhase.CLIMBING:
             # Геометрический climb: летим горизонтально по ЗАМОРОЖЕННОМУ yaw —
@@ -1682,13 +1790,44 @@ class LocalPlanner(Node):
                 pub_yaw = self._climb_pub_yaw
             else:
                 pub_yaw = goal_angle
-            pub_v_east  = speed * math.cos(pub_yaw)
-            pub_v_north = speed * math.sin(pub_yaw)
+            # Ограничение горизонтальной скорости (см. climb_horizontal_speed_max):
+            # quad наклоняется для forward thrust → vertical thrust падает →
+            # drone проваливается во время climb. Cap=1.0м/с оставляет тягу
+            # на vertical climb 1.0м/с без оверrun PX4 attitude controller.
+            climb_h_max = float(self.get_parameter('climb_horizontal_speed_max').value)
+            # Yaw-align gate: если drone ещё не повернулся к pub_yaw (waypoint
+            # switch дал 180° разворот), aggressive yaw rotation 150-200°/с
+            # тормозит общий thrust на 5-8% → drone проваливается (лог 23:29
+            # pz=2.23→1.89 за 1.3с во время 19°/тик rotation). Уменьшаем
+            # horizontal velocity пропорционально yaw error: при err>=45° → 0
+            # (drone крутится на месте + лезет vertical), при err=0 → max.
+            if self._px4_yaw is not None:
+                real_yaw_enu = math.pi / 2.0 - self._px4_yaw
+                yaw_err = abs(((pub_yaw - real_yaw_enu + math.pi)
+                                % (2.0 * math.pi)) - math.pi)
+                yaw_align = max(0.0, 1.0 - yaw_err / (math.pi / 4.0))
+            else:
+                yaw_align = 1.0
+            climb_speed = min(speed, climb_h_max) * yaw_align
+            pub_v_east  = climb_speed * math.cos(pub_yaw)
+            pub_v_north = climb_speed * math.sin(pub_yaw)
             # Синхронизация VFH-фильтра с pub_yaw: без неё _yaw_history накапливает
             # raw VFH sector-picks (расхождение 15-25° от climb_pub видно в логах) →
             # при выходе DESCENDING→NONE первый pub_yaw=yaw_smoothed скачет на это
             # отклонение → видимая петля. deque(maxlen=3) сам выталкивает старое.
             self._yaw_history.append(pub_yaw)
+            # CLIMB-TRACE: каждые 5 тиков (2Hz) — показать что drone видит впереди.
+            # Помогает понять момент abort wall / drone «плюхается» — corтext данных.
+            if self._diag_counter % 5 == 0:
+                go_str = (f'({self._climb_obj_x:.1f},{self._climb_obj_y:.1f})'
+                          if self._climb_obj_x is not None else 'None')
+                gh_str = (f'{geom_obs_height:.2f}' if geom_obs_height is not None else 'None')
+                gd_str = (f'{geom_obs_dist:.2f}' if geom_obs_dist is not None else 'None')
+                self.get_logger().info(
+                    f'[CLIMB-TRACE] pz={pz:.2f} climb_z={self._climb_z:.2f} '
+                    f'pub_yaw={math.degrees(pub_yaw):.0f}° v=({pub_v_east:.2f},{pub_v_north:.2f}) '
+                    f'obj_trig={go_str} depth_h={gh_str} depth_d={gd_str}'
+                )
         elif self._climb_phase == ClimbPhase.DESCENDING:
             # v26: управляемое снижение к cruise_z с frozen yaw=anchor.
             # VFH горизонтально НЕ работает — depth-кадр на высоте 2.7м
@@ -1826,6 +1965,59 @@ class LocalPlanner(Node):
                 f'vfh_sector={vfh_sector_str} '
                 f'emergency_active={emergency_active}'
             )
+
+        # ── [ROTATE-DIAG] — лог резких поворотов pub_yaw / real yaw ─────────
+        # WARN когда |Δpub_yaw| > _ROTATE_LOG_THRESHOLD за один тик (10Hz).
+        # Это значит за 100мс команда поворота изменилась на >15° = 150°/с rate.
+        # Источники: переход между фазами, handoff, waypoint switch, VFH-pick.
+        # Real yaw (от PX4) — для сравнения: drone физически догоняет команду.
+        _ROTATE_LOG_THRESHOLD = math.radians(15)
+        real_yaw = self._px4_yaw if self._px4_yaw is not None else 0.0
+        # ENU yaw из PX4 NED heading: yaw_enu = π/2 − yaw_ned.
+        real_yaw_enu = math.pi / 2.0 - real_yaw
+        d_pub = None
+        d_real = None
+        if self._prev_pub_yaw_diag is not None:
+            d_pub = ((pub_yaw - self._prev_pub_yaw_diag + math.pi)
+                     % (2.0 * math.pi)) - math.pi
+        if self._prev_real_yaw_diag is not None:
+            d_real = ((real_yaw_enu - self._prev_real_yaw_diag + math.pi)
+                      % (2.0 * math.pi)) - math.pi
+        if ((d_pub is not None and abs(d_pub) > _ROTATE_LOG_THRESHOLD)
+                or (d_real is not None and abs(d_real) > _ROTATE_LOG_THRESHOLD)):
+            climb_pub_s = (f'{math.degrees(self._climb_pub_yaw):.0f}'
+                           if self._climb_pub_yaw is not None else 'None')
+            anch_s      = (f'{math.degrees(self._descent_anchor_yaw):.0f}'
+                           if self._descent_anchor_yaw is not None else 'None')
+            self.get_logger().warn(
+                f'[ROTATE-DIAG] phase={self._climb_phase.name} '
+                f'pub_yaw={math.degrees(pub_yaw):.0f}° '
+                f'Δpub={math.degrees(d_pub):.0f}° '
+                f'real_yaw={math.degrees(real_yaw_enu):.0f}° '
+                f'Δreal={math.degrees(d_real):.0f}° '
+                f'goal_angle={math.degrees(goal_angle):.0f}° '
+                f'climb_pub={climb_pub_s}° anchor={anch_s}° '
+                f'yaw_sm={math.degrees(yaw_smoothed):.0f}° '
+                f'pub_v=({pub_v_north:.2f},{pub_v_east:.2f}) '
+                f'mode={"AVOID" if near_obstacle else "CRUISE"}'
+            )
+        self._prev_pub_yaw_diag  = pub_yaw
+        self._prev_real_yaw_diag = real_yaw_enu
+
+        # Yaw rate slew limit: ограничиваем |Δpub_yaw| между тиками к
+        # yaw_rate_max_deg/10Hz. drone не делает aggressive rotation 200°/с →
+        # PX4 thrust не падает → drone не проваливается во время CLIMBING
+        # (лог 2026-05-23 23:38: drone провалился pz 2.20→1.97 при v=(0,0)
+        # из-за rotation вокруг своей оси, не horizontal motion).
+        yaw_rate_max = math.radians(float(self.get_parameter('yaw_rate_max_deg').value))
+        dt = 0.1  # 10Hz control loop
+        max_step = yaw_rate_max * dt
+        if self._prev_pub_yaw_diag is not None:
+            yaw_diff_step = ((pub_yaw - self._prev_pub_yaw_diag + math.pi)
+                             % (2.0 * math.pi)) - math.pi
+            if abs(yaw_diff_step) > max_step:
+                pub_yaw = (self._prev_pub_yaw_diag
+                           + math.copysign(max_step, yaw_diff_step))
 
         self._pub_velocity(pub_v_north, pub_v_east, -v_up, pub_yaw)
 
