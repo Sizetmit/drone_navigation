@@ -46,7 +46,7 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Point, PoseStamped
-from nav_msgs.msg import Path
+from nav_msgs.msg import OccupancyGrid, Path
 from px4_msgs.msg import (
     OffboardControlMode,
     TrajectorySetpoint,
@@ -56,7 +56,7 @@ from px4_msgs.msg import (
 from rclpy.clock import Clock
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from std_msgs.msg import Bool, ColorRGBA, String
 from vision_msgs.msg import Detection3DArray
 from visualization_msgs.msg import Marker, MarkerArray
@@ -244,6 +244,13 @@ _STATE_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
 )
+# QoS для /rtabmap/map и /rtabmap/cloud_obstacles (latched, накапливаемые карты).
+_MAP_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+)
 
 
 class LocalPlanner(Node):
@@ -386,6 +393,12 @@ class LocalPlanner(Node):
         self._descending_ticks:          int       = 0
         # Reason входа в DESCENDING — для логирования при выходе в NONE.
         self._descend_reason:            str       = ''
+        # Grid-gate для release climb: persistent 2D bitmap из /rtabmap/cloud_obstacles.
+        # /rtabmap/map имеет bug 2D-проекции (см. global_planner.py:23) — используем
+        # 3D облако + сами проецируем (z>=0.5м, выше земли). Metadata (origin,
+        # resolution, size) — из /rtabmap/map.info.
+        self._map_info                              = None    # nav_msgs.msg.MapMetaData
+        self._obstacles_bitmap: 'np.ndarray | None' = None    # 2D uint8, 1=occupied
         # Anchor yaw для descent-hold. Устанавливается ОДИН РАЗ при активации
         # climb (= _climb_pub_yaw, LOS-direction) и держится frozen через весь
         # climb+descent. Не обновляется per-tick — иначе drone разворачивается
@@ -426,6 +439,12 @@ class LocalPlanner(Node):
                                  self._px4_att_cb, _PX4_QOS)
         self.create_subscription(String, '/mission_state',
                                  self._mission_state_cb, _STATE_QOS)
+        # Grid-gate для release climb (см. _grid_occupied_ahead). QoS такой же
+        # как у global_planner для cloud_obstacles (TRANSIENT_LOCAL, latched).
+        self.create_subscription(OccupancyGrid,    '/rtabmap/map',
+                                 self._map_cb, _MAP_QOS)
+        self.create_subscription(PointCloud2,      '/rtabmap/cloud_obstacles',
+                                 self._cloud_cb, _MAP_QOS)
 
         self.create_timer(0.1, self._control_loop)
         self.get_logger().info(
@@ -618,6 +637,43 @@ class LocalPlanner(Node):
         sinp = 2.0 * (w * y - z * x)
         sinp = max(-1.0, min(1.0, sinp))
         self._px4_pitch = math.asin(sinp)
+
+    def _map_cb(self, msg: OccupancyGrid) -> None:
+        """Сохраняем metadata карты (origin/resolution/size) для grid-gate.
+        Сами data игнорируем — есть bug 2D-проекции в RTAB-Map, используем
+        cloud_obstacles+проекция (см. _cloud_cb)."""
+        self._map_info = msg.info
+
+    def _cloud_cb(self, msg: PointCloud2) -> None:
+        """Парсим cloud_obstacles, проецируем в 2D bitmap. Cells со z>=0.5м
+        (исключаем землю) идут в bitmap=1. Без metadata карты — пропускаем.
+        Логика — точная копия global_planner._cloud_to_binary."""
+        if self._map_info is None or msg.width == 0:
+            return
+        info = self._map_info
+        if info.resolution <= 0 or info.width == 0 or info.height == 0:
+            return
+        field_offsets = {f.name: f.offset for f in msg.fields}
+        if 'x' not in field_offsets:
+            return
+        ox = field_offsets['x']
+        oy = field_offsets.get('y', ox + 4)
+        oz = field_offsets.get('z', ox + 8)
+        step = msg.point_step
+        n = msg.width * msg.height
+        bitmap = np.zeros((info.height, info.width), dtype=np.uint8)
+        data = np.frombuffer(msg.data, dtype=np.uint8).reshape(n, step)
+        xs = data[:, ox:ox + 4].copy().view(np.float32).reshape(-1)
+        ys = data[:, oy:oy + 4].copy().view(np.float32).reshape(-1)
+        zs = data[:, oz:oz + 4].copy().view(np.float32).reshape(-1)
+        valid = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(zs) & (zs >= 0.5)
+        xs, ys = xs[valid], ys[valid]
+        cols_idx = np.floor((xs - info.origin.position.x) / info.resolution).astype(int)
+        rows_idx = np.floor((ys - info.origin.position.y) / info.resolution).astype(int)
+        mask = ((rows_idx >= 0) & (rows_idx < info.height)
+                & (cols_idx >= 0) & (cols_idx < info.width))
+        bitmap[rows_idx[mask], cols_idx[mask]] = 1
+        self._obstacles_bitmap = bitmap
 
     def _mission_state_cb(self, msg: String) -> None:
         new_state = msg.data
@@ -892,6 +948,53 @@ class LocalPlanner(Node):
         proj_y = py + t * dy_path
         lateral = math.hypot(obs_x - proj_x, obs_y - proj_y)
         return lateral <= _GEOM_PATH_CORRIDOR
+
+    def _grid_occupied_ahead(self, px: float, py: float, pub_yaw: float,
+                              forward_m: float = 1.5
+                              ) -> 'tuple[bool, str]':
+        """Grid-gate для release climb: проверяет ячейки occupancy под drone'ом
+        и вперёд по pub_yaw до forward_m. Возвращает (occupied, status_str).
+        Persistent — bitmap накапливается из cloud_obstacles, не зависит от
+        YOLO frame stability или depth FOV. Source: /rtabmap/cloud_obstacles
+        + /rtabmap/map metadata. Координаты ENU (px,py из _get_pose).
+        Fallback: bitmap/info None → return (False, 'no-map') — depth-only release."""
+        if self._obstacles_bitmap is None or self._map_info is None:
+            return False, 'no-map'
+        info = self._map_info
+        res = info.resolution
+        if res <= 0:
+            return False, 'no-map'
+        ox = info.origin.position.x
+        oy = info.origin.position.y
+        H, W = self._obstacles_bitmap.shape
+
+        def _cell(wx: float, wy: float) -> 'tuple[int,int] | None':
+            c = int(math.floor((wx - ox) / res))
+            r = int(math.floor((wy - oy) / res))
+            if 0 <= r < H and 0 <= c < W:
+                return r, c
+            return None
+
+        # Sample точек: под drone + вперёд по pub_yaw с шагом 0.25м до forward_m.
+        # Длина iris ~0.5м, +1м safety = 1.5м forward. Stride 0.25м (2.5×resolution=0.1м).
+        cell_under = _cell(px, py)
+        cell_under_str = 'oob'
+        if cell_under is not None:
+            cell_under_str = 'occupied' if self._obstacles_bitmap[cell_under] else 'free'
+
+        steps = max(1, int(math.ceil(forward_m / 0.25)))
+        any_occ = False
+        for i in range(steps + 1):
+            d = i * 0.25
+            wx = px + d * math.cos(pub_yaw)
+            wy = py + d * math.sin(pub_yaw)
+            cell = _cell(wx, wy)
+            if cell is None:
+                continue
+            if self._obstacles_bitmap[cell]:
+                any_occ = True
+                break
+        return any_occ, cell_under_str
 
     def _climb_should_release(self, px: float, py: float) -> bool:
         """True если geometric climb пройден: дрон проекционно за obj_at_trigger
@@ -1577,12 +1680,28 @@ class LocalPlanner(Node):
                                                       if self._climb_pub_yaw is not None
                                                       else yaw_smoothed)
                 elif self._no_candidate_ticks >= _GEOM_RELEASE_CLEAR_TICKS:
-                    self.get_logger().info(
-                        f'3D AVOID (geom): обогнал препятствие на '
-                        f'{_GEOM_TAIL_CLEARANCE:.1f}м + {_GEOM_RELEASE_CLEAR_TICKS}т '
-                        f'свободно → возврат к высоте {tz:.1f}м'
-                    )
-                    self._transition_to_descending('release_normal')
+                    # Grid-gate: release только если 2D occupancy bitmap (persistent
+                    # от /rtabmap/cloud_obstacles) показывает свободно вперёд на 1.5м.
+                    # depth FOV на 2.5м altitude не покрывает car-top → ложный
+                    # depth-clear → release mid-pickup → drone «плюхается на капот».
+                    # Bitmap независим от YOLO и текущего depth-кадра, накопительный.
+                    use_yaw = (self._climb_pub_yaw
+                               if self._climb_pub_yaw is not None else yaw_smoothed)
+                    grid_occ, cell_under = self._grid_occupied_ahead(px, py, use_yaw)
+                    if not grid_occ:
+                        self.get_logger().info(
+                            f'3D AVOID (geom): обогнал препятствие на '
+                            f'{_GEOM_TAIL_CLEARANCE:.1f}м + {_GEOM_RELEASE_CLEAR_TICKS}т '
+                            f'свободно → возврат к высоте {tz:.1f}м '
+                            f'[grid: under={cell_under} ahead=free]'
+                        )
+                        self._transition_to_descending('release_normal')
+                    elif self._diag_counter % 10 == 0:
+                        self.get_logger().info(
+                            f'3D AVOID (geom): release pending — grid-gate '
+                            f'(occupancy впереди на 1.5м: under={cell_under} '
+                            f'ahead=occupied) держит climb'
+                        )
                 # else: along-проекция ≥ tail_clearance, но depth ещё видит
                 # препятствие на пути (длинная машина, drone над её серединой).
                 # Держим climb, ждём пока depth очистится.
