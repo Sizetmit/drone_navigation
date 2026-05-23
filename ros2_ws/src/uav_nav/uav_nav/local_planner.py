@@ -47,7 +47,12 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Point, PoseStamped
 from nav_msgs.msg import Path
-from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleLocalPosition
+from px4_msgs.msg import (
+    OffboardControlMode,
+    TrajectorySetpoint,
+    VehicleAttitude,
+    VehicleLocalPosition,
+)
 from rclpy.clock import Clock
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -284,6 +289,9 @@ class LocalPlanner(Node):
         self._px4_ned_y:  float | None = None
         self._px4_ned_z:  float | None = None
         self._px4_yaw:    float | None = None   # NED heading
+        self._px4_pitch:  float | None = None   # NED pitch (рад). Для diag-лога:
+        # проверить гипотезу что _estimate_sector_obstacle завышает world_z
+        # при forward flight (drone tilt -5..-10° → camera-frame Y_cam смещён).
 
         # Семантические препятствия от /semantic_obstacles. Каждый элемент:
         #   {'x','y','z','class_id','inflation','speed_factor','trigger_distance'}
@@ -389,6 +397,10 @@ class LocalPlanner(Node):
         self.create_subscription(VehicleLocalPosition,
                                  '/fmu/out/vehicle_local_position_v1',
                                  self._px4_pos_cb, _PX4_QOS)
+        # VehicleAttitude — quaternion для извлечения pitch (диагностика depth).
+        self.create_subscription(VehicleAttitude,
+                                 '/fmu/out/vehicle_attitude',
+                                 self._px4_att_cb, _PX4_QOS)
         self.create_subscription(String, '/mission_state',
                                  self._mission_state_cb, _STATE_QOS)
 
@@ -575,6 +587,15 @@ class LocalPlanner(Node):
         self._px4_ned_z = float(msg.z)
         self._px4_yaw   = float(msg.heading)   # NED yaw (рад, от North CW)
 
+    def _px4_att_cb(self, msg: VehicleAttitude) -> None:
+        # PX4 quaternion: q=[w, x, y, z] в NED. pitch = asin(2*(w*y - z*x)).
+        # Положительный pitch = нос вверх (NED). При forward flight quadcopter
+        # имеет pitch<0 (нос вниз для горизонтального ускорения).
+        w, x, y, z = float(msg.q[0]), float(msg.q[1]), float(msg.q[2]), float(msg.q[3])
+        sinp = 2.0 * (w * y - z * x)
+        sinp = max(-1.0, min(1.0, sinp))
+        self._px4_pitch = math.asin(sinp)
+
     def _mission_state_cb(self, msg: String) -> None:
         new_state = msg.data
         if new_state != self._mission_state:
@@ -687,10 +708,22 @@ class LocalPlanner(Node):
         if not face_mask.any():
             return None
         rows = np.arange(sub.shape[0], dtype=np.float64)[:, None]
-        # camera_optical: X=right, Y=down, Z=forward. Tilt=0 → world_z = pz - Y_cam.
-        # Y_cam = (v - cy) * d / fy
+        # camera_optical: X=right, Y=down, Z=forward. Камера зафиксирована на body.
+        # При drone pitch≠0 формула pz - Y_cam даёт ошибку d × sin(|pitch|).
+        # При forward flight quadcopter pitch=-5..-10° (nose down для горизонтального
+        # ускорения), depth завышал world_z → false climb-trigger на низких car
+        # (h=1.5м показывался как 1.7-1.9) и false EMERGENCY abort при подходе
+        # к next car (h=1.5 при pitch=-10°, dist=5 показывался как 2.3 ≥ 2.19).
+        # Лог 2026-05-23 21:43 GEOM HEIGHT t=591.34: h=2.29 abort, реально car_blue
+        # на dist≈5м с pitch≈-10° = 1.5 + 5*sin(10°) = 1.5 + 0.87 = 2.37 (false).
+        # Формула: world_z = pz + d*sin(pitch) - Y_cam * cos(pitch).
+        # При pitch=0 сводится к старой pz - Y_cam.
+        # Fallback на pitch=0 если VehicleAttitude ещё не пришла (TAKEOFF/init).
+        pitch = self._px4_pitch if self._px4_pitch is not None else 0.0
+        cos_p = math.cos(pitch)
+        sin_p = math.sin(pitch)
         d_face   = np.where(face_mask, sub, np.nan)
-        world_z  = pz - (rows - cy_) * d_face / fy
+        world_z  = pz + d_face * sin_p - (rows - cy_) * d_face / fy * cos_p
         world_z  = np.where(world_z > _GEOM_GROUND_THRESHOLD, world_z, np.nan)
         if not np.isfinite(world_z).any():
             return None
@@ -731,7 +764,13 @@ class LocalPlanner(Node):
             return False
         rows = np.arange(sub.shape[0], dtype=np.float64)[:, None]
         d_face  = np.where(within, sub, np.nan)
-        world_z = pz - (rows - cy_) * d_face / fy
+        # Pitch-компенсация (см. _estimate_sector_obstacle). Та же формула,
+        # та же причина: LOS-проверка в active climb сравнивает world_z с pz-margin,
+        # без компенсации pitch завышает world_z → ложный «блок» поверх низких car.
+        pitch = self._px4_pitch if self._px4_pitch is not None else 0.0
+        cos_p = math.cos(pitch)
+        sin_p = math.sin(pitch)
+        world_z = pz + d_face * sin_p - (rows - cy_) * d_face / fy * cos_p
         world_z = np.where(world_z > _GEOM_GROUND_THRESHOLD, world_z, np.nan)
         if not np.isfinite(world_z).any():
             return False
@@ -1349,10 +1388,25 @@ class LocalPlanner(Node):
                         )
 
         if (geom_obs_dist is not None) and (self._diag_counter % 5 == 0):
+            # h_corrected — расчёт ЕСЛИ применить pitch-компенсацию:
+            #   h_real ≈ geom_obs_height - dist × sin(pitch)
+            # При pitch<0 (нос вниз, forward flight): уменьшает завышенную h.
+            # При pitch=0: h_corrected = geom_obs_height (без изменений).
+            # Это диагностика — реально в _estimate_sector_obstacle pitch=0
+            # предполагается (см. L661). Корреляция h vs pitch покажет
+            # систематическую ошибку.
+            pitch_str = (f'{math.degrees(self._px4_pitch):.1f}'
+                         if self._px4_pitch is not None else 'N/A')
+            if self._px4_pitch is not None:
+                h_corrected = geom_obs_height - geom_obs_dist * math.sin(self._px4_pitch)
+                hc_str = f'{h_corrected:.2f}'
+            else:
+                hc_str = 'N/A'
             self.get_logger().info(
                 f'GEOM HEIGHT: sector={math.degrees(yaw_smoothed):.0f}°, '
                 f'obstacle_height={geom_obs_height:.2f}m, dist={geom_obs_dist:.2f}m, '
-                f'on_path={on_path}, person_veto={person_veto}, climb_z={geom_climb_z}'
+                f'on_path={on_path}, person_veto={person_veto}, climb_z={geom_climb_z}, '
+                f'pitch={pitch_str}°, h_corrected={hc_str}m'
             )
 
         if self._climb_phase == ClimbPhase.CLIMBING:
