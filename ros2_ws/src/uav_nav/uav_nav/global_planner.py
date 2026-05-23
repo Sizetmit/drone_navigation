@@ -72,12 +72,14 @@ _CLOUD_QOS = QoSProfile(
 )
 
 # Fix H' (z-based, без YOLO): для A* в obstacles попадают только точки cloud
-# с z ≥ _ASTAR_Z_MIN. Низкие препятствия (машины ≤ 1.8м) drone перелетит через
-# geom climb в local_planner, поэтому A* их игнорирует и строит прямой путь.
-# Высокие (стены ≥1.8м) остаются — A* их обходит. 1.8м = _GEOM_BORDERLINE_FACTOR
-# (0.6) × max_climb_height (3.0м) — совпадает с порогом в local_planner: если
-# A* пропустил препятствие, geom climb его обработает.
-_ASTAR_Z_MIN            = 1.8
+# с z ≥ _ASTAR_Z_MIN. Низкие препятствия drone перелетит через geom climb
+# в local_planner, A* их игнорирует и строит прямой путь. Высокие остаются —
+# A* их обходит. 2.2м = _GEOM_ABORT_BORDERLINE_FACTOR (0.73) × max_climb_height
+# (3.0м) — совпадает с порогом EMERGENCY abort wall в local_planner: если A*
+# пропустил препятствие, geom climb попробует, а если высота окажется ≥2.2 →
+# abort. Раньше было 1.8м (=trigger gate), но это давало false-positive A*-обход
+# на pickup-кабинах (real ~1.8-2.0м) и car-top с SLAM noise z=1.8-1.9.
+_ASTAR_Z_MIN            = 2.2
 # Fix I (z-aware extra inflation): точки cloud с z >= _HIGH_OBSTACLE_Z — явно
 # стены/потолок, выше любой машины. Они получают ДОПОЛНИТЕЛЬНЫЙ inflate поверх
 # обычного, чтобы A* строил путь подальше — иначе depth-камера ловит верх
