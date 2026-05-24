@@ -682,7 +682,8 @@ class LocalPlanner(Node):
         ys = data[:, oy:oy + 4].copy().view(np.float32).reshape(-1)
         zs = data[:, oz:oz + 4].copy().view(np.float32).reshape(-1)
         finite = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(zs)
-        valid_low = finite & (zs >= 0.5)
+        valid_low = finite & (zs >= 0.3)    # v31.5: 0.5→0.3 (захватываем pickup-body
+                                             # если cabin-top не отсканирован сбоку)
         valid_high = finite & (zs >= 2.5)   # walls/потолок, не cars
         # Стандартный bitmap (z>=0.5): для release grid-gate.
         xs_l, ys_l = xs[valid_low], ys[valid_low]
@@ -974,7 +975,7 @@ class LocalPlanner(Node):
         return lateral <= _GEOM_PATH_CORRIDOR
 
     def _grid_occupied_ahead(self, px: float, py: float, pub_yaw: float,
-                              forward_m: float = 1.5
+                              forward_m: float = 3.0
                               ) -> 'tuple[bool, str]':
         """Grid-gate для release climb: проверяет ячейки occupancy под drone'ом
         и вперёд по pub_yaw до forward_m. Возвращает (occupied, status_str).
