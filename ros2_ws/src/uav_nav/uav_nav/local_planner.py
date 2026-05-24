@@ -291,6 +291,15 @@ class LocalPlanner(Node):
         # на 5-8% → drone проваливается на 0.2-0.4м во время climb. 60°/с
         # = поворот 180° за 3с с малым thrust impact (~1-2%).
         self.declare_parameter('yaw_rate_max_deg', 60.0)
+        # Person hard safety stop в cruise/NONE фазе. inflation=3м (semantic_rules)
+        # — soft VFH-veto, не блокирует когда drone УЖЕ в zone. 1.5м — жёсткий
+        # floor: drone freeze (pub_v=0) пока person ближе. CLIMBING/DESCENDING
+        # уже имеют свой override через _forbidden_class_ahead.
+        self.declare_parameter('person_hard_stop_dist', 1.5)
+        # Скорость active retreat от person при срабатывании safety. 0.5м/с
+        # — медленно, drone не дёргается резко, person успевает отойти. 1.0м/с
+        # компенсирует PX4 inertia (drone тормозит → отступает → дрейф).
+        self.declare_parameter('person_retreat_speed', 1.0)
         self.declare_parameter('descend_vz',               0.6)   # м/с вниз (положительный)
         self.declare_parameter('descend_done_eps',         0.3)   # м — переход в NONE при pz≤tz+eps
         self.declare_parameter('descend_max_ticks',         60)   # safety fallback (6с при 10Hz)
@@ -398,7 +407,12 @@ class LocalPlanner(Node):
         # 3D облако + сами проецируем (z>=0.5м, выше земли). Metadata (origin,
         # resolution, size) — из /rtabmap/map.info.
         self._map_info                              = None    # nav_msgs.msg.MapMetaData
-        self._obstacles_bitmap: 'np.ndarray | None' = None    # 2D uint8, 1=occupied
+        self._obstacles_bitmap: 'np.ndarray | None' = None    # 2D uint8, z>=0.5м
+        # Bitmap только для высоких препятствий (z>=2.5м = walls/потолок).
+        # Используется как trigger-gate: если obj_xy лежит в этом bitmap,
+        # geom climb НЕ триггерится — это стена (real wall), не car, drone
+        # не должен пытаться её перелетать (depth с partial view даёт h=1.5-1.7).
+        self._high_obstacles_bitmap: 'np.ndarray | None' = None
         # Anchor yaw для descent-hold. Устанавливается ОДИН РАЗ при активации
         # climb (= _climb_pub_yaw, LOS-direction) и держится frozen через весь
         # climb+descent. Не обновляется per-tick — иначе drone разворачивается
@@ -662,18 +676,28 @@ class LocalPlanner(Node):
         step = msg.point_step
         n = msg.width * msg.height
         bitmap = np.zeros((info.height, info.width), dtype=np.uint8)
+        high_bitmap = np.zeros((info.height, info.width), dtype=np.uint8)
         data = np.frombuffer(msg.data, dtype=np.uint8).reshape(n, step)
         xs = data[:, ox:ox + 4].copy().view(np.float32).reshape(-1)
         ys = data[:, oy:oy + 4].copy().view(np.float32).reshape(-1)
         zs = data[:, oz:oz + 4].copy().view(np.float32).reshape(-1)
-        valid = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(zs) & (zs >= 0.5)
-        xs, ys = xs[valid], ys[valid]
-        cols_idx = np.floor((xs - info.origin.position.x) / info.resolution).astype(int)
-        rows_idx = np.floor((ys - info.origin.position.y) / info.resolution).astype(int)
-        mask = ((rows_idx >= 0) & (rows_idx < info.height)
-                & (cols_idx >= 0) & (cols_idx < info.width))
-        bitmap[rows_idx[mask], cols_idx[mask]] = 1
+        finite = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(zs)
+        valid_low = finite & (zs >= 0.5)
+        valid_high = finite & (zs >= 2.5)   # walls/потолок, не cars
+        # Стандартный bitmap (z>=0.5): для release grid-gate.
+        xs_l, ys_l = xs[valid_low], ys[valid_low]
+        cl = np.floor((xs_l - info.origin.position.x) / info.resolution).astype(int)
+        rl = np.floor((ys_l - info.origin.position.y) / info.resolution).astype(int)
+        ml = ((rl >= 0) & (rl < info.height) & (cl >= 0) & (cl < info.width))
+        bitmap[rl[ml], cl[ml]] = 1
+        # High bitmap (z>=2.5): для trigger-gate (не trigger climb на walls).
+        xs_h, ys_h = xs[valid_high], ys[valid_high]
+        ch = np.floor((xs_h - info.origin.position.x) / info.resolution).astype(int)
+        rh = np.floor((ys_h - info.origin.position.y) / info.resolution).astype(int)
+        mh = ((rh >= 0) & (rh < info.height) & (ch >= 0) & (ch < info.width))
+        high_bitmap[rh[mh], ch[mh]] = 1
         self._obstacles_bitmap = bitmap
+        self._high_obstacles_bitmap = high_bitmap
 
     def _mission_state_cb(self, msg: String) -> None:
         new_state = msg.data
@@ -1010,7 +1034,20 @@ class LocalPlanner(Node):
         along = dx * math.cos(yaw_t) + dy * math.sin(yaw_t)
         return along > _GEOM_TAIL_CLEARANCE
 
-    def _person_ahead(self, px: float, py: float, goal_angle: float) -> bool:
+    @staticmethod
+    def _vertical_clearance_ok(o: dict, pz: float) -> bool:
+        """True если drone (pz) **выше** sphere разufdfния obstacle на
+        VERTICAL_CLEARANCE_M. Person max_height=2.0м из semantic_rules,
+        drone в active climb на 2.5-2.7м → clearance 0.5-0.7м. Veto skip,
+        drone может пролетать СВЕРХУ. Без этого drone abort'ил climb при
+        person'е под собой в active climb."""
+        oz = float(o.get('z', 0.0))
+        max_h = float(o.get('max_height', 2.0))
+        top = oz + max_h
+        return (pz - top) > 0.5   # 0.5м safety clearance
+
+    def _person_ahead(self, px: float, py: float, goal_angle: float,
+                       pz: 'float | None' = None) -> bool:
         """True если в семантике есть person в его inflation_radius (сфера
         отчуждения) и в конусе ±_VERT_CONE_HALF от направления на цель.
         Используется как жёсткий запрет вертикального обхода: над людьми мы
@@ -1019,6 +1056,9 @@ class LocalPlanner(Node):
         реальная зона запрета (см. semantic_rules.yaml)."""
         for o in self._semantic_obs:
             if o.get('class_id') != 'person':
+                continue
+            # 3D-sphere: drone выше person max_height на clearance — skip veto.
+            if pz is not None and self._vertical_clearance_ok(o, pz):
                 continue
             dx = o['x'] - px
             dy = o['y'] - py
@@ -1033,14 +1073,22 @@ class LocalPlanner(Node):
         return False
 
     def _forbidden_class_ahead(self, px: float, py: float,
-                                goal_angle: float) -> 'str | None':
+                                goal_angle: float,
+                                pz: 'float | None' = None) -> 'str | None':
         """Возвращает class_id первого semantic obs с allow_vertical_avoidance=
         false в inflation_radius (сфера отчуждения) и конусе ±_VERT_CONE_HALF
         от goal_angle. Использует inflation, а не trigger_distance — иначе
         emergency abort срабатывал когда person в 6м, прерывая climb когда
-        ещё рано спускаться. 3м (inflation для person) — реальная зона."""
+        ещё рано спускаться. 3м (inflation для person) — реальная зона.
+        v31.3: pz передаётся → 3D-sphere veto (drone выше → skip)."""
         for o in self._semantic_obs:
             if o.get('allow_vertical', False):
+                continue
+            # 3D-sphere: drone выше obstacle max_height — skip veto, drone
+            # может пролетать СВЕРХУ. Применяется только в active climb
+            # (когда pz передан) — для trigger climb сохраняем 2D-only (drone
+            # на cruise_z, не должен trigger climb рядом с person'ом).
+            if pz is not None and self._vertical_clearance_ok(o, pz):
                 continue
             dx = o['x'] - px
             dy = o['y'] - py
@@ -1053,6 +1101,41 @@ class LocalPlanner(Node):
             if abs(diff) <= _VERT_CONE_HALF:
                 return o.get('class_id', '?')
         return None
+
+    def _is_high_obstacle_at(self, wx: float, wy: float) -> bool:
+        """True если world point (wx, wy) попадает в cell high-obstacle bitmap
+        (cloud z>=2.5м, реальные стены/потолок). Используется как trigger-gate
+        для climb: depth с partial view может видеть wall как h=1.5-1.7 (внизу
+        стены) → false climb-trigger. Persistent grid от RTAB-Map знает что
+        там wall (z>=2.5 точки на потолке/наверху стены)."""
+        if self._high_obstacles_bitmap is None or self._map_info is None:
+            return False
+        info = self._map_info
+        if info.resolution <= 0:
+            return False
+        col = int(math.floor((wx - info.origin.position.x) / info.resolution))
+        row = int(math.floor((wy - info.origin.position.y) / info.resolution))
+        H, W = self._high_obstacles_bitmap.shape
+        if 0 <= row < H and 0 <= col < W:
+            return bool(self._high_obstacles_bitmap[row, col])
+        return False
+
+    def _nearest_person(self, px: float, py: float
+                         ) -> 'tuple[float, float, float] | None':
+        """Возвращает (x, y, distance) ближайшего person в _semantic_obs.
+        None если person нет. Используется для hard safety retreat в cruise
+        (NONE phase) — drone активно отступает от person'a если distance
+        < person_hard_stop_dist (компенсирует inertia drone'а)."""
+        nearest = None
+        nearest_d = float('inf')
+        for o in self._semantic_obs:
+            if o.get('class_id') != 'person':
+                continue
+            d = math.hypot(o['x'] - px, o['y'] - py)
+            if d < nearest_d:
+                nearest_d = d
+                nearest = (o['x'], o['y'], d)
+        return nearest
 
     # ── Семантические правила и визуализация ──────────────────────────────────
 
@@ -1439,10 +1522,15 @@ class LocalPlanner(Node):
             # близкой машине VFH дёргает yaw_smoothed на ±70°, depth ищет
             # препятствие вбок и не видит следующую машину впереди → handoff
             # не срабатывает → drone опускается между машинами.
+            # v31.4: в NONE phase используем goal_angle (куда drone ХОЧЕТ лететь),
+            # а не yaw_smoothed (где VFH сейчас рулит). При близком obstacle VFH
+            # дёргает yaw_smoothed ±300° → depth-сектор не aligned с pickup →
+            # drone «затупил» 2.5с до случайного aligning (лог 2026-05-25 00:14
+            # t=170-172: 25 ticks of VFH-dithering before climb-trigger).
             if self._climb_phase == ClimbPhase.CLIMBING and self._climb_pub_yaw is not None:
                 lookup_yaw = self._climb_pub_yaw
             else:
-                lookup_yaw = yaw_smoothed
+                lookup_yaw = goal_angle
             est = self._estimate_sector_obstacle(lookup_yaw, pz, depth_angles_arr)
             if est is not None:
                 geom_obs_dist, geom_obs_height = est
@@ -1510,9 +1598,25 @@ class LocalPlanner(Node):
                     self.get_logger().info(
                         f'GEOM abort-cooldown: {remaining:.1f}с до next climb'
                     )
+                # Wall-gate: persistent high-obstacle bitmap (cloud z>=2.5м)
+                # знает где реально стены/потолок. Если obj_xy попадает туда —
+                # depth видит partial wall (h=1.5-1.7 нижняя часть), trigger
+                # был бы false: drone не должен пытаться перелетать стену.
+                # Также проверяем точку 0.5м вперёд по pub_yaw/yaw_smoothed
+                # чтобы поймать edge wall (drone близко к front face).
+                is_wall = False
+                if geom_obs_x is not None and geom_obs_y is not None:
+                    if self._is_high_obstacle_at(geom_obs_x, geom_obs_y):
+                        is_wall = True
+                if is_wall and self._diag_counter % 20 == 0:
+                    self.get_logger().info(
+                        f'GEOM wall-gate: obj=({geom_obs_x:.1f},{geom_obs_y:.1f}) '
+                        f'в high-bitmap (z>=2.5м) — skip climb (реальная стена)'
+                    )
                 if (not class_veto
                         and not low_obstacle
                         and not in_abort_cooldown
+                        and not is_wall
                         and on_path
                         and geom_obs_dist < trig_d
                         and geom_obs_dist <= far_d
@@ -1566,7 +1670,7 @@ class LocalPlanner(Node):
             # прямо по курсу в pub_cone но НЕ в goal_cone → abort не срабатывал).
             check_yaw = (self._climb_pub_yaw
                          if self._climb_pub_yaw is not None else goal_angle)
-            forbidden = self._forbidden_class_ahead(px, py, check_yaw)
+            forbidden = self._forbidden_class_ahead(px, py, check_yaw, pz=pz)
             # PER-TICK SAFETY (b): depth видит препятствие выше borderline на
             # пути полёта (стена/высокий объект). При triggering это отсекалось
             # borderline-gate, но в активном climb depth с приближением к стене
@@ -1850,7 +1954,7 @@ class LocalPlanner(Node):
             re_trig_margin = float(self.get_parameter('geom_safety_margin').value)
             # NB: pub_yaw в DESCENDING-фазе устанавливается ниже на anchor,
             # поэтому здесь напрямую проверяем по anchor (pub_yaw ещё не определён).
-            forbid_re = (self._forbidden_class_ahead(px, py, self._descent_anchor_yaw)
+            forbid_re = (self._forbidden_class_ahead(px, py, self._descent_anchor_yaw, pz=pz)
                          if self._descent_anchor_yaw is not None else 'no-anchor')
             re_trigger_ready = (
                 geom_obs_height is not None
@@ -1984,7 +2088,7 @@ class LocalPlanner(Node):
                             f'< {emerg_d:.2f}м прямо по pub_yaw'
                         )
             # Emergency: forbidden class в конусе впереди.
-            forbid_d = self._forbidden_class_ahead(px, py, pub_yaw)
+            forbid_d = self._forbidden_class_ahead(px, py, pub_yaw, pz=pz)
             if forbid_d is not None:
                 pub_v_east = 0.0
                 pub_v_north = 0.0
@@ -2137,6 +2241,27 @@ class LocalPlanner(Node):
             if abs(yaw_diff_step) > max_step:
                 pub_yaw = (self._prev_pub_yaw_diag
                            + math.copysign(max_step, yaw_diff_step))
+
+        # Person hard safety FREEZE (NONE phase only — CLIMBING/DESCENDING
+        # имеют свои override через _forbidden_class_ahead). Если ближайший
+        # person ближе person_hard_stop_dist, drone тормозит (pub_v=0).
+        # v31.2: убран active retreat — был слепой (vector «от person» мог
+        # вести в pickup/wall, drone сходил с A*-path и врезался). Сейчас
+        # положимся на A* person inflation (2м circles) — drone не должен
+        # подходить близко в обычном случае. Если drone оказался близко
+        # (drift, новый person detected late) — freeze, ждём пока A*
+        # перестроит или person отойдёт.
+        if self._climb_phase == ClimbPhase.NONE:
+            nearest = self._nearest_person(px, py)
+            hard_stop = float(self.get_parameter('person_hard_stop_dist').value)
+            if nearest is not None and nearest[2] < hard_stop:
+                pub_v_east  = 0.0
+                pub_v_north = 0.0
+                if self._diag_counter % 5 == 0:
+                    self.get_logger().warn(
+                        f'[PERSON-SAFETY] freeze: person в {nearest[2]:.2f}м '
+                        f'< {hard_stop:.1f}м, drone остановлен'
+                    )
 
         self._pub_velocity(pub_v_north, pub_v_east, -v_up, pub_yaw)
 

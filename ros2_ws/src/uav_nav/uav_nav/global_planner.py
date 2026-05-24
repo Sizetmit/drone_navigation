@@ -46,6 +46,7 @@ from px4_msgs.msg import VehicleLocalPosition
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Bool
+from vision_msgs.msg import Detection3DArray
 
 from uav_nav.algorithms.astar import astar_2d
 
@@ -86,6 +87,15 @@ _ASTAR_Z_MIN            = 2.2
 # стены в близкой зоне и local_planner делает ложный climb-trigger.
 _HIGH_OBSTACLE_Z        = 2.5    # м — порог «явно стена»
 _HIGH_OBSTACLE_EXTRA_M  = 0.5    # м — дополнительный отступ (итого ≈0.7м)
+# Person inflation для A*: persons (z<2.2, не попадают в cloud-based obstacles)
+# инжектируются как круги radius=3м в obstacle bitmap → A* обходит. Без этого
+# A* строил path через коридор с person'ом, drone в local_planner подлетал
+# впритык до person и активировал retreat (но между стен retreat плохо
+# работает — vector «от person» может вести в wall).
+_PERSON_A_STAR_INFLATION_M = 2.0  # ⬇ v31.2: 3.0→2.0 (drone больше места между walls и persons,
+                                  # raньше A* строил slim corridor и drone уходил в стену)
+_PERSON_TTL_S              = 5.0  # ⬆ v31.1: 2→5 (longer persistence для stable A*)
+_PERSON_MERGE_RADIUS       = 2.5  # v31.1: detections в этом радиусе = same person
 
 
 def _inflate_grid(obstacles: np.ndarray, radius_cells: int) -> np.ndarray:
@@ -349,6 +359,7 @@ def main(args=None):
         'px4_pos':          None,   # (x_enu, y_enu) — позиция из PX4 EKF (NED→ENU)
         'last_replan':      0.0,    # throttle для cloud_callback
         'slam_alert_until': 0.0,    # time.monotonic() — конец паузы после крэша SLAM
+        'persons':          [],     # list[(x, y, last_seen_t)] — для A* person inflation
     }
 
     # ── Паблишер пути ─────────────────────────────────────────────────────────
@@ -399,6 +410,36 @@ def main(args=None):
         # drone их перелетит через geom climb. Стены/высокое (z≥1.8) остаются
         # в grid — A* их обходит. Используем SLAM-cloud напрямую, без YOLO.
         obstacles = _cloud_to_binary(state['cloud'], info, z_min=_ASTAR_Z_MIN)
+
+        # Person inflation: persons (z<2.2, не в cloud-grid) добавляются как круги
+        # radius=_PERSON_A_STAR_INFLATION_M в obstacles. A* видит persons как
+        # большие препятствия → строит обход. Без этого drone подлетал к person'у
+        # впритык и retreat плохо работал между walls (вектор от person вёл в стену).
+        now_t = time.monotonic()
+        cutoff_t = now_t - _PERSON_TTL_S
+        state['persons'] = [(x, y, t) for (x, y, t) in state['persons'] if t > cutoff_t]
+        if state['persons']:
+            r_cells_person = max(1, int(math.ceil(_PERSON_A_STAR_INFLATION_M / resolution)))
+            r2 = r_cells_person * r_cells_person
+            added_total = 0
+            for (px_p, py_p, _t) in state['persons']:
+                col_c = int(math.floor((px_p - info.origin.position.x) / resolution))
+                row_c = int(math.floor((py_p - info.origin.position.y) / resolution))
+                # Draw filled circle.
+                for dr in range(-r_cells_person, r_cells_person + 1):
+                    for dc in range(-r_cells_person, r_cells_person + 1):
+                        if dr * dr + dc * dc > r2:
+                            continue
+                        rr, cc = row_c + dr, col_c + dc
+                        if 0 <= rr < info.height and 0 <= cc < info.width:
+                            if obstacles[rr, cc] == 0:
+                                obstacles[rr, cc] = 1
+                                added_total += 1
+            if added_total > 0:
+                node.get_logger().info(
+                    f'Person-inflation: {len(state["persons"])} person'
+                    f'(radius={_PERSON_A_STAR_INFLATION_M:.1f}м), +{added_total} ячеек'
+                )
 
         # Раздуть препятствия на радиус дрона
         radius_cells = max(0, int(math.ceil(inflation_radius / resolution)))
@@ -601,6 +642,45 @@ def main(args=None):
                 state['last_replan'] = time.monotonic()
                 try_plan()
 
+    def semantic_callback(msg: Detection3DArray) -> None:
+        """Stable person tracking для A*-injection. Persons из одного кадра
+        с position jitter ±0.5-1.5м → merge с existing (low-pass position).
+        Без этого state['persons'] count колебался 1↔2↔3 каждый кадр → A*
+        replan давал разные circles → drone «терялся» между разными path.
+        TTL 5с (раньше 2с): persons держатся дольше при временной потере YOLO."""
+        now = time.monotonic()
+        # Сначала expired cleanup.
+        ttl = _PERSON_TTL_S
+        state['persons'] = [(x, y, t) for (x, y, t) in state['persons']
+                            if now - t < ttl]
+        # Для каждого нового detection: ищем existing в радиусе MERGE_RADIUS.
+        # Если есть — low-pass position update + refresh timestamp.
+        # Если нет — добавляем как новый entry.
+        merge_radius = _PERSON_MERGE_RADIUS
+        alpha = 0.3   # low-pass: new_pos = (1-α)*old + α*detect (плавно стабилизируется)
+        for det in msg.detections:
+            cls = det.results[0].hypothesis.class_id if det.results else ''
+            if cls != 'person':
+                continue
+            nx = float(det.bbox.center.position.x)
+            ny = float(det.bbox.center.position.y)
+            best_i = -1
+            best_d = merge_radius
+            for i, (ox, oy, _ot) in enumerate(state['persons']):
+                d = math.hypot(ox - nx, oy - ny)
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            if best_i >= 0:
+                ox, oy, _ = state['persons'][best_i]
+                state['persons'][best_i] = (
+                    (1.0 - alpha) * ox + alpha * nx,
+                    (1.0 - alpha) * oy + alpha * ny,
+                    now,
+                )
+            else:
+                state['persons'].append((nx, ny, now))
+
     def goal_callback(msg: PoseStamped) -> None:
         if state['map'] is None or state['cloud'] is None:
             node.get_logger().warn(
@@ -636,6 +716,7 @@ def main(args=None):
     node.create_subscription(PoseStamped,          '/goal_pose',                         goal_callback,       10)
     node.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', px4_pos_callback,    _PX4_QOS)
     node.create_subscription(Bool,                 '/slam_crash_alert',                  slam_crash_callback, 10)
+    node.create_subscription(Detection3DArray,     '/semantic_obstacles',                semantic_callback,   10)
 
     # ── Периодический ретрай ──────────────────────────────────────────────────
     # Нужен если: цель задана, но TF был недоступен в момент goal_callback,

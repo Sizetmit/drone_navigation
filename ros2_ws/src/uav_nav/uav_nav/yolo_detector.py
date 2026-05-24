@@ -136,7 +136,14 @@ def main(args=None):
             bgr = arr
 
         # --- Инференс ---
-        results = model(bgr, verbose=False, conf=conf_thresh, classes = [0,2,7,29])
+        # v30: classes сокращены до [0=person, 29=frisbee]. Cars/trucks (2,7)
+        # обрабатываются через /rtabmap/cloud_obstacles + grid-gate в local_planner
+        # (persistent 2D bitmap, не зависит от YOLO frame stability). YOLO для
+        # cars давал нестабильные детекты frame-by-frame → нет persistence как
+        # для person → release climb мог сработать на False-тике mid-pickup.
+        # Grid-gate решает эту проблему универсально. Person оставлен для
+        # safety-veto в climb-trigger и emergency abort.
+        results = model(bgr, verbose=False, conf=conf_thresh, classes=[0, 29])
         boxes = results[0].boxes
 
         # --- Detection2DArray ---
