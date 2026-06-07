@@ -143,7 +143,7 @@ def main(args=None):
         # для person → release climb мог сработать на False-тике mid-pickup.
         # Grid-gate решает эту проблему универсально. Person оставлен для
         # safety-veto в climb-trigger и emergency abort.
-        results = model(bgr, verbose=False, conf=conf_thresh, classes=[0, 29])
+        results = model(bgr, verbose=False, conf=conf_thresh, classes=[0])
         boxes = results[0].boxes
 
         # --- Detection2DArray ---

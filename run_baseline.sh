@@ -12,7 +12,7 @@ return_to_start() {
         --timeout 60 2>&1 | grep -E "(достигнута|таймаут)"
     
     echo "  → стабилизация 15с..."
-    sleep 15
+    sleep 3
     
     # Реальная позиция дрона
     POS=$(timeout 3 ros2 topic echo /fmu/out/vehicle_local_position_v1 \
